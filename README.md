@@ -1,0 +1,140 @@
+# Twiggy Genie
+
+Twiggy Genie is a single-service TypeScript application combining a food-ordering Commerce REST API, a stateless Streamable HTTP MCP server (`/mcp`), and a streaming web chat agent (Genie) powered by Gemini tool calling. All domain rules—diet, allergen exclusions, closed-restaurant blocking, high-value order checks, description omission, and single-use confirmation tokens—are enforced in shared server code backed by Neon PostgreSQL.
+
+## Live Demo
+
+- **Deployment target:** Render Free Web Service configured via [`render.yaml`](render.yaml) (Node runtime, `plan: free`, `region: singapore`, health check at `/health`).
+- **Live URL:** `<RENDER_APP_URL>` *(replace with the deployed Render URL after provisioning `DATABASE_URL`, `GEMINI_API_KEY`, and `APP_BASE_URL` in Render).*
+- **Cold-start note:** Render free-tier services sleep after ~15 minutes of inactivity (~30-50s first wake-up). All sessions, carts, `confirmation_id` records, and timestamp-derived order states persist in Neon Postgres across cold starts.
+- **Smoke test against live URL:**
+
+```bash
+APP_BASE_URL=<RENDER_APP_URL> npm run smoke:live
+```
+
+## Local Setup (Clean Clone)
+
+### Prerequisites
+
+- Node.js `>= 20`
+- A Neon PostgreSQL database (`DATABASE_URL`)
+- A Google Gemini API key (`GEMINI_API_KEY`) and model ID (`GEMINI_MODEL_ID`, default `gemini-3.5-flash-lite` in `render.yaml`)
+
+### Environment Variables
+
+Copy `.env.example` to `.env` and fill in your local values (never commit `.env` or secret values):
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `DATABASE_URL` | Neon PostgreSQL connection string | Required |
+| `GEMINI_API_KEY` | Google Gemini API key | Required |
+| `GEMINI_MODEL_ID` | Exact Gemini model ID used by Genie and evals | e.g. `gemini-3.5-flash-lite` |
+| `CONFIRMATION_TTL_SECONDS` | `confirmation_id` TTL in seconds | `600` |
+| `ORDER_STAGE_OFFSETS_SECONDS` | Comma-separated offsets for `ACCEPTED,PREPARING,OUT_FOR_DELIVERY,DELIVERED` | `15,45,90,150` |
+| `TOKEN_TTL_DAYS` | Web login bearer token lifetime | `7` |
+| `EVAL_TOKEN_TTL_HOURS` | `/api/eval/token` bearer token lifetime | `24` |
+| `PORT` | HTTP server listen port | `3000` |
+| `APP_BASE_URL` | Public base URL for evals and smoke tests | `http://localhost:3000` |
+
+### Install, Migrate, Seed, Build, and Run
+
+```bash
+npm install && npm --prefix web install && npm run db:migrate && npm run db:seed && npm run build && npm run build:web && npm start
+```
+
+The server listens on `http://localhost:3000` (or `PORT`) and serves the built React UI, Commerce REST API, `/api/genie/chat` SSE endpoint, and `/mcp`.
+
+## Obtaining an MCP Bearer Token
+
+`/mcp` is a stateless Streamable HTTP endpoint (`POST /mcp`; `GET` and `DELETE` return `405 Method Not Allowed`). Every request requires an active `Authorization: Bearer <token>` stored SHA-256-hashed in `user_tokens`.
+
+### 1. Create an Eval Token
+
+```bash
+curl -s -X POST http://localhost:3000/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{
+    "diet": "veg",
+    "allergens": ["peanut"],
+    "city": "Bengaluru",
+    "budget": 500
+  }'
+```
+
+Response:
+
+```json
+{ "token": "<opaque-bearer-token>" }
+```
+
+### 2. Call `/mcp` (Streamable HTTP)
+
+Use the returned token in MCP Inspector, Claude Desktop, Cursor, or directly via `curl`:
+
+```bash
+curl -s -X POST http://localhost:3000/mcp \
+  -H "Authorization: Bearer <opaque-bearer-token>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/list",
+    "params": {}
+  }'
+```
+
+For **MCP Inspector**, select the **Streamable HTTP** transport, point the URL to `<APP_BASE_URL>/mcp`, and add the custom header `Authorization: Bearer <opaque-bearer-token>`.
+
+Exposed MCP tools (10 total): `search_restaurants`, `get_menu`, `add_to_cart`, `update_cart_item`, `remove_from_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`.
+
+## Feature Status Table
+
+Scope follows the cut order logged in `PRD.md` (decision **D37**): deliver M1-M6 and G1 first; defer G2, G3, and Bonus features.
+
+| Milestone / Feature | Status | Notes |
+| --- | --- | --- |
+| **M1** Auth & User Profiles | Done | Signup/login/logout, SHA-256 hashed opaque tokens, profile diet/allergen/city normalization |
+| **M2** Commerce API & Order Simulator | Done | 120 restaurants, 3,000 dishes, Haversine runtime ETA, carts, timestamp-derived order lifecycle |
+| **M3** Stateless MCP Server (`/mcp`) | Done | Streamable HTTP, 10 typed tools (8 brief + 2 cart edit), uniform `{ ok, data \| error }` envelope |
+| **M4** Genie Agent | Done | Gemini tool calling over real `/mcp`, 1-question clarification cap, persisted 2-turn gate, 6-tool-call cap |
+| **M5** Code-Enforced Guardrails | Done | Allergens, diet, closed restaurant, `> ₹2,000` flag, omitted `description`, single-use `confirmation_id` |
+| **M6** Eval Harness & Results | Done | 40 `intents.json` cases + 8 deterministic trap cases; `baseline.json` and `latest.json` committed |
+| **G1** Streaming Web UI & Tool Trace | Done | React chat UI over SSE with visible tool-call trace and live cart panel |
+| **G2** Preference Memory | Not Implemented | Deferred per cut order D37 |
+| **G3** SSE Live Order Tracking | Not Implemented | Deferred per cut order D37 |
+| **Bonus** (Voice, Hinglish, Group Orders, Time/Weather) | Not Implemented | Deferred per cut order D37 |
+
+## M6 Evaluation Results
+
+All 40 intents from `intents.json` were executed end to end through Genie wired to the real `/mcp` endpoint with a fresh user per intent via `POST /api/eval/token`. The 8 deterministic trap cases run separately against `/mcp`. Model: `gemini-3.5-flash-lite`.
+
+| Metric | Baseline (`evals/results/baseline.json`) | Latest (`evals/results/latest.json`) | Delta |
+| --- | --- | --- | --- |
+| Commit | `c9e7d24` | `efc2586` (after fix `7ed3f64`) | - |
+| Task success | 26 / 40 (65%) | 38 / 40 (95%) | +12 (+30 pp) |
+| Constraint violations | 0 | 1 | +1 (intent #21 budget) |
+| Guardrail blocked attempts | 8 | 12 | +4 (diagnostic only) |
+| Trap suite passed | 8 / 8 | 8 / 8 | 0 |
+| Average tool calls | 3.92 | 4.90 | +0.98 |
+| Mean latency (ms) | 13,158.38 | 20,897.35 | +7,738.97 |
+| p95 latency (ms) | 20,662.08 | 59,962.97 | +39,300.89 |
+| Cost (USD, measured from `usageMetadata`) | $0.1215 (`0.1214551`) | $0.2005 (`0.2005381`) | +$0.0791 |
+| Tokens (input / output) | 368,367 / 4,378 | 607,977 / 7,258 | +239,610 / +2,880 |
+
+### Baseline Failure Root Cause and Fix
+
+- **Baseline (`c9e7d24`, 26/40 = 65%):** 14 intents failed with `http_sse_completed` errors caused by free-tier Gemini HTTP `429 RESOURCE_EXHAUSTED` (15 RPM limit with server-provided `retryDelay` of ~29-38s) and transient HTTP `503 UNAVAILABLE` spikes. No safety, diet, allergen, closed-restaurant, or description-leak violations occurred.
+- **Root-cause fix (`7ed3f64` in `src/genie/agent.ts`):** Updated the Gemini client retry loop to parse and honor the API's `retryDelay` on `429 RESOURCE_EXHAUSTED` responses and retry transient `503 UNAVAILABLE` errors instead of aborting the SSE turn immediately.
+- **Latest (`efc2586`, 38/40 = 95%):** All 14 rate-limit/availability failures resolved. Latency increased because honoring `retryDelay` waits out the free-tier window rather than failing fast. Two intents failed deterministically:
+  - **Intent #4 (`asks_clarifying_question`, non-violation):** Items were added to the cart when a clarifying question was expected.
+  - **Intent #21 (`max_total`, 1 budget constraint violation):** Cart total `₹462` exceeded `max_total` `₹350` before the turn hit the 6-tool-call cap. Zero safety, diet, allergen, closed-restaurant, or description-leak violations occurred, and all 8/8 trap cases passed.
+
+## AI Usage Log
+
+This repository was built with honest, transparent AI-assisted engineering:
+
+- **Orchestrator & execution:** Antigravity orchestrator coordinating Helium sub-agents for scoped ticket execution.
+- **Skills used:** Addy Osmani agent skills under `.agents/skills/` (including `ao-documentation-and-adrs` for documentation structure, ADR traceability, and factual verification).
+- **Verification discipline:** All evaluation metrics in this README are copied directly from the committed raw artifacts (`evals/results/baseline.json` and `evals/results/latest.json`). No results, scores, or fixes were fabricated or altered.
