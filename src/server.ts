@@ -1,11 +1,15 @@
 import { createApp } from './app.js';
 import { loadEnv } from './config/env.js';
 import { closePool } from './db/pool.js';
+import { createGenieRouter } from './routes/genie.routes.js';
 import { createMcpRouter } from './routes/mcp.routes.js';
 
 const env = loadEnv();
 const app = createApp({
   mcpRouter: createMcpRouter(),
+  genieRouter: createGenieRouter({
+    mcpBaseUrl: `http://127.0.0.1:${env.port}`,
+  }),
 });
 
 const server = app.listen(env.port, () => {
