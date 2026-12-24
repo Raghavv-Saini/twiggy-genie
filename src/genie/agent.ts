@@ -145,16 +145,42 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isRateLimitError(error: unknown): boolean {
+function isTransientGeminiError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const err = error as { status?: unknown; code?: unknown; message?: unknown };
-  if (err.status === 429 || err.code === 429 || err.code === 'RESOURCE_EXHAUSTED') {
+  if (
+    err.status === 429 ||
+    err.code === 429 ||
+    err.status === 503 ||
+    err.code === 503 ||
+    err.status === 500 ||
+    err.code === 500 ||
+    err.code === 'RESOURCE_EXHAUSTED' ||
+    err.code === 'UNAVAILABLE'
+  ) {
     return true;
   }
   if (typeof err.message === 'string') {
-    return /\b429\b|resource[_\s]exhausted|rate[_\s]limit/i.test(err.message);
+    return /\b(429|503|500)\b|resource[_\s]exhausted|rate[_\s]limit|unavailable|high demand/i.test(
+      err.message,
+    );
   }
   return false;
+}
+
+function parseRetryDelayMs(error: unknown): number | null {
+  if (!error || typeof error !== 'object') return null;
+  const msg = (error as { message?: unknown }).message;
+  if (typeof msg !== 'string') return null;
+  const retryInMatch = msg.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
+  if (retryInMatch?.[1]) {
+    return Math.min(65_000, Math.ceil(Number.parseFloat(retryInMatch[1]) * 1000) + 1000);
+  }
+  const retryDelayMatch = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (retryDelayMatch?.[1]) {
+    return Math.min(65_000, Math.ceil(Number.parseFloat(retryDelayMatch[1]) * 1000) + 1000);
+  }
+  return null;
 }
 
 function createDefaultGeminiRunner(apiKey: string): GenieModelRunner {
@@ -162,7 +188,8 @@ function createDefaultGeminiRunner(apiKey: string): GenieModelRunner {
 
   return async (input) => {
     let lastError: unknown;
-    for (let attempt = 0; attempt <= MAX_GEMINI_429_RETRIES; attempt++) {
+    const maxRetries = Math.max(MAX_GEMINI_429_RETRIES, 4);
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
         const response = await ai.models.generateContent({
           model: input.modelId,
@@ -212,8 +239,9 @@ function createDefaultGeminiRunner(apiKey: string): GenieModelRunner {
         };
       } catch (error) {
         lastError = error;
-        if (isRateLimitError(error) && attempt < MAX_GEMINI_429_RETRIES) {
-          const backoffMs = 500 * 2 ** attempt;
+        if (isTransientGeminiError(error) && attempt < maxRetries) {
+          const hintedMs = parseRetryDelayMs(error);
+          const backoffMs = hintedMs ?? 2000 * 2 ** attempt;
           await sleep(backoffMs);
           continue;
         }
