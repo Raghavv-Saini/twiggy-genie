@@ -1,0 +1,34 @@
+flowchart LR
+    subgraph Client["Clients"]
+        WebUI["Web UI (React + SSE Chat + Live Cart)"]
+        ExtMCP["External MCP Clients (Claude / Cursor / Inspector / Evals)"]
+    end
+
+    subgraph Server["Express TypeScript Server"]
+        REST["Commerce REST API (/api/auth, /api/profile, /api/restaurants, /api/cart, /api/orders, /api/eval/token)"]
+        GenieSSE["Genie Chat SSE (/api/genie/chat)"]
+        MCP["Stateless Streamable HTTP (/mcp)"]
+    end
+
+    subgraph Domain["Shared Commerce Domain Layer"]
+        Guardrails["Guardrails (Diet, Allergens, Closed Restaurant, >2000 Flag, Description Omission)"]
+        CartOrder["Cart, Confirmation Snapshot & Order Lifecycle Simulator"]
+        Auth["Token Hashing & Per-User Isolation"]
+    end
+
+    subgraph External["Data & AI Backends"]
+        Neon["Neon Postgres (11 tables: users, user_tokens, restaurants, dishes, carts, cart_items, order_confirmations, orders, order_items, genie_conversations, genie_messages)"]
+        Gemini["Gemini API (Tool Calling + Usage Metadata)"]
+    end
+
+    WebUI -->|HTTPS REST| REST
+    WebUI -->|SSE Stream| GenieSSE
+    ExtMCP -->|Bearer POST /mcp| MCP
+    GenieSSE -->|Tool Calling| Gemini
+    GenieSSE -->|Bearer POST /mcp| MCP
+
+    REST --> Domain
+    MCP --> Domain
+    GenieSSE --> Auth
+
+    Domain --> Neon
