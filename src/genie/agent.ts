@@ -79,6 +79,7 @@ export interface GenieModelTurnOutput {
     name: string;
     args: Record<string, unknown>;
   }>;
+  rawModelParts?: Part[];
   usage?: GenieUsageMetadata;
 }
 
@@ -202,6 +203,7 @@ function createDefaultGeminiRunner(apiKey: string): GenieModelRunner {
         return {
           ...(textParts.length > 0 ? { text: textParts.join('') } : {}),
           ...(functionCalls.length > 0 ? { functionCalls } : {}),
+          ...(parts.length > 0 ? { rawModelParts: parts } : {}),
           usage: {
             input_tokens: inputTokens,
             output_tokens: outputTokens,
@@ -457,21 +459,25 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
         break;
       }
 
-      // Append model turn containing function calls to history.
-      const modelParts: Part[] = [];
-      if (modelOutput.text && modelOutput.text.length > 0) {
-        modelParts.push({ text: modelOutput.text });
+      // Append model turn containing function calls to history, preserving raw parts (including thoughtSignature for Gemini 3.x).
+      if (modelOutput.rawModelParts && modelOutput.rawModelParts.length > 0) {
+        contents.push({ role: 'model', parts: modelOutput.rawModelParts });
+      } else {
+        const modelParts: Part[] = [];
+        if (modelOutput.text && modelOutput.text.length > 0) {
+          modelParts.push({ text: modelOutput.text });
+        }
+        for (const call of functionCalls) {
+          modelParts.push({
+            functionCall: {
+              ...(call.id ? { id: call.id } : {}),
+              name: call.name,
+              args: call.args,
+            },
+          });
+        }
+        contents.push({ role: 'model', parts: modelParts });
       }
-      for (const call of functionCalls) {
-        modelParts.push({
-          functionCall: {
-            ...(call.id ? { id: call.id } : {}),
-            name: call.name,
-            args: call.args,
-          },
-        });
-      }
-      contents.push({ role: 'model', parts: modelParts });
 
       const functionResponseParts: Part[] = [];
 
