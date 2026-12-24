@@ -99,9 +99,10 @@ async function getEvalToken(baseUrl: string): Promise<string> {
     signal: AbortSignal.timeout(10_000),
   });
   assert(res.status === 200 || res.status === 201, `POST /api/eval/token returned HTTP ${res.status}.`);
-  const body = (await res.json()) as { token?: string };
-  assert(typeof body.token === 'string' && body.token.length > 0, 'Missing token in /api/eval/token response.');
-  return body.token;
+  const body = (await res.json()) as { token?: string; data?: { token?: string } };
+  const token = body.data?.token ?? body.token;
+  assert(typeof token === 'string' && token.length > 0, 'Missing token in /api/eval/token response.');
+  return token;
 }
 
 async function checkMcp(baseUrl: string, token: string): Promise<void> {
