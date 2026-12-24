@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: twiggy-genie
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci && npm run build && npm --prefix web ci && npm run build:web
+    startCommand: npm run db:migrate && npm start
+    healthCheckPath: /health
+    # PORT is injected automatically by Render at runtime.
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL_ID
+        value: gemini-3.5-flash-lite
+      - key: APP_BASE_URL
+        sync: false
+      - key: CONFIRMATION_TTL_SECONDS
+        value: "600"
+      - key: ORDER_STAGE_OFFSETS_SECONDS
+        value: "15,45,90,150"
+      - key: TOKEN_TTL_DAYS
+        value: "7"
+      - key: EVAL_TOKEN_TTL_HOURS
+        value: "24"
