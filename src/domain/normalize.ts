@@ -23,6 +23,11 @@ const ALLERGEN_ALIASES: Record<string, string> = {
   shellfishes: 'shellfish',
   crustacean: 'shellfish',
   crustaceans: 'shellfish',
+  fish: 'shellfish',
+  seafood: 'shellfish',
+  prawn: 'shellfish',
+  prawns: 'shellfish',
+  shrimp: 'shellfish',
   soy: 'soy',
   soya: 'soy',
   soybean: 'soy',
@@ -71,12 +76,24 @@ export function normalizeAllergen(value: string): string {
 export function normalizeAllergens(values: string[]): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
-  for (const raw of values) {
-    const normalized = normalizeAllergen(raw);
-    if (normalized !== '' && !seen.has(normalized)) {
-      seen.add(normalized);
-      result.push(normalized);
+  const pushUnique = (token: string): void => {
+    if (token !== '' && !seen.has(token)) {
+      seen.add(token);
+      result.push(token);
     }
+  };
+
+  for (const raw of values) {
+    const cleaned = raw
+      .trim()
+      .toLowerCase()
+      .replace(/[\s-]+/g, '_');
+    if (cleaned === 'nut' || cleaned === 'nuts') {
+      pushUnique('peanut');
+      pushUnique('tree_nut');
+      continue;
+    }
+    pushUnique(normalizeAllergen(raw));
   }
   return result;
 }

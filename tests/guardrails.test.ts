@@ -28,10 +28,17 @@ describe('normalizeAllergen / normalizeAllergens', () => {
     expect(normalizeAllergen('soybeans')).toBe('soy');
     expect(normalizeAllergen('soya')).toBe('soy');
     expect(normalizeAllergen('shellfishes')).toBe('shellfish');
+    expect(normalizeAllergen('fish')).toBe('shellfish');
+    expect(normalizeAllergen('seafood')).toBe('shellfish');
+    expect(normalizeAllergen('prawn')).toBe('shellfish');
+    expect(normalizeAllergen('prawns')).toBe('shellfish');
+    expect(normalizeAllergen('shrimp')).toBe('shellfish');
     expect(normalizeAllergen('wheat')).toBe('gluten');
   });
 
-  it('normalizes arrays and deduplicates aliases', () => {
+  it('normalizes arrays, expands nuts to peanut + tree_nut, and deduplicates aliases', () => {
+    expect(normalizeAllergens(['nuts'])).toEqual(['peanut', 'tree_nut']);
+    expect(normalizeAllergens(['nut'])).toEqual(['peanut', 'tree_nut']);
     expect(
       normalizeAllergens(['Peanuts', 'peanut', 'Tree Nuts', 'nuts', 'EGGS', '  ']),
     ).toEqual(['peanut', 'tree_nut', 'egg']);

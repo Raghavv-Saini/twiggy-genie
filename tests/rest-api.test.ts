@@ -123,6 +123,7 @@ describe('Express REST API (Neon integration)', () => {
 
     expect(evalTokenRes.status).toBe(200);
     expect(evalTokenRes.body.ok).toBe(true);
+    expect(evalTokenRes.body.token).toBe(evalTokenRes.body.data.token);
     const token: string = evalTokenRes.body.data.token;
     expect(typeof token).toBe('string');
     expect(token.length).toBeGreaterThanOrEqual(32);

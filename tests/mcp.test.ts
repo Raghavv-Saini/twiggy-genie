@@ -147,10 +147,15 @@ describe('MCP /mcp Streamable HTTP endpoint (integration)', () => {
     }
   });
 
-  it('lists all 10 exact MCP tool names', async () => {
+  it('lists all 10 exact MCP tool names with outputSchema', async () => {
     const listResult = await client.listTools();
     const names = listResult.tools.map((tool) => tool.name).sort();
     expect(names).toEqual([...MCP_TOOL_NAMES].sort());
+    expect(listResult.tools).toHaveLength(10);
+    for (const tool of listResult.tools) {
+      expect(tool.outputSchema).toBeDefined();
+      expect(tool.outputSchema?.type).toBe('object');
+    }
   });
 
   it('omits description from search_restaurants and get_menu responses', async () => {

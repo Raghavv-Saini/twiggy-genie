@@ -51,7 +51,7 @@ export function createMcpRouter(): Router {
       cleanup();
       if (!res.headersSent) {
         res.status(500).json(
-          fail('INVALID_ARGUMENTS', 'An unexpected internal error occurred.', {}),
+          fail('INTERNAL_ERROR', 'An unexpected internal error occurred.', {}),
         );
       }
     }

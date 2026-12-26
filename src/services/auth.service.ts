@@ -25,6 +25,8 @@ import { normalizeAllergens, normalizeCity } from '../domain/normalize.js';
 const SCRYPT_SALT_BYTES = 16;
 const SCRYPT_KEYLEN = 64;
 const TOKEN_BYTES = 32;
+// Constant dummy hash used to keep login response timing uniform when email is not found.
+const DUMMY_PASSWORD_HASH = `${'0'.repeat(SCRYPT_SALT_BYTES * 2)}:${'0'.repeat(SCRYPT_KEYLEN * 2)}`;
 
 const USER_SELECT_COLUMNS =
   'id, email, password_hash, address, city, lat, lng, diet, allergens, default_budget, created_at';
@@ -216,7 +218,11 @@ export async function login(input: unknown): Promise<AuthResponse> {
   );
 
   const userRow = userResult.rows[0];
-  if (!userRow || !(await verifyPassword(parsed.password, userRow.password_hash))) {
+  if (!userRow) {
+    await verifyPassword(parsed.password, DUMMY_PASSWORD_HASH);
+    throw new AppError('UNAUTHORIZED', 'Invalid email or password.');
+  }
+  if (!(await verifyPassword(parsed.password, userRow.password_hash))) {
     throw new AppError('UNAUTHORIZED', 'Invalid email or password.');
   }
 

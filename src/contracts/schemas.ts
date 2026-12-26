@@ -61,7 +61,7 @@ export const evalTokenSchema = z
     city: nonEmptyString,
     budget: z.number().int().positive().nullable().optional(),
   })
-  .strict();
+  .strip();
 
 // ---------------------------------------------------------------------------
 // REST query & body schemas (PRD §4)
@@ -126,13 +126,13 @@ export const orderIdParamSchema = z
 export const addCartItemBodySchema = z
   .object({
     dish_id: nonEmptyString,
-    quantity: positiveInt,
+    quantity: positiveInt.max(50),
   })
   .strict();
 
 export const updateCartItemBodySchema = z
   .object({
-    quantity: positiveInt,
+    quantity: positiveInt.max(50),
   })
   .strict();
 
@@ -140,6 +140,7 @@ export const placeOrderBodySchema = z
   .object({
     confirmation_id: nonEmptyString,
     high_value_confirmed: z.boolean().optional(),
+    budget_override_confirmed: z.boolean().optional(),
   })
   .strict();
 
@@ -157,6 +158,7 @@ export const genieChatBodySchema = z
 export const searchRestaurantsInputSchema = z
   .object({
     cuisine: z.string().trim().min(1).optional(),
+    veg: z.boolean().optional(),
     query: z.string().trim().min(1).optional(),
     max_price: z.number().finite().positive().optional(),
     min_rating: z.number().finite().min(0).max(5).optional(),
@@ -195,14 +197,14 @@ export const getMenuInputSchema = z
 export const addToCartInputSchema = z
   .object({
     dish_id: nonEmptyString,
-    quantity: positiveInt,
+    quantity: positiveInt.max(50),
   })
   .strict();
 
 export const updateCartItemInputSchema = z
   .object({
     dish_id: nonEmptyString,
-    quantity: positiveInt,
+    quantity: positiveInt.max(50),
   })
   .strict();
 
@@ -220,6 +222,7 @@ export const placeOrderInputSchema = z
   .object({
     confirmation_id: nonEmptyString,
     high_value_confirmed: z.boolean().optional(),
+    budget_override_confirmed: z.boolean().optional(),
   })
   .strict();
 
@@ -247,6 +250,18 @@ export const MCP_TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodTypeAny> = {
   track_order: trackOrderInputSchema,
   cancel_order: cancelOrderInputSchema,
 };
+
+export const mcpToolOutputSchema = z.object({
+  ok: z.boolean(),
+  data: z.any().optional(),
+  error: z
+    .object({
+      code: z.string(),
+      message: z.string(),
+      details: z.record(z.unknown()).optional(),
+    })
+    .optional(),
+});
 
 // ---------------------------------------------------------------------------
 // Inferred input types

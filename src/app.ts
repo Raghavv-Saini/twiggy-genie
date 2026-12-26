@@ -41,10 +41,80 @@ function isReservedPath(pathname: string): boolean {
   );
 }
 
+const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+function createSlidingWindowRateLimiter(maxRequests: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (process.env.NODE_ENV === 'test') {
+      next();
+      return;
+    }
+
+    const ip = req.ip ?? req.socket?.remoteAddress ?? '';
+    if (LOOPBACK_IPS.has(ip)) {
+      next();
+      return;
+    }
+
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const key = ip || 'unknown';
+    const existing = hits.get(key);
+    const recent = existing ? existing.filter((ts) => ts > cutoff) : [];
+
+    if (recent.length >= maxRequests) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((recent[0]! + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json(
+        fail('INVALID_ARGUMENTS', 'Too many requests. Please try again later.', {
+          reason: 'rate_limited',
+          retry_after_seconds: retryAfterSeconds,
+        }),
+      );
+      hits.set(key, recent);
+      return;
+    }
+
+    recent.push(now);
+    hits.set(key, recent);
+
+    if (hits.size > 5000) {
+      for (const [entryKey, timestamps] of hits) {
+        const kept = timestamps.filter((ts) => ts > cutoff);
+        if (kept.length === 0) {
+          hits.delete(entryKey);
+        } else {
+          hits.set(entryKey, kept);
+        }
+      }
+    }
+
+    next();
+  };
+}
+
 export function createApp(options?: CreateAppOptions): Express {
   const app = express();
 
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
   app.use(express.json({ limit: '1mb' }));
+
+  const windowMs = 60_000;
+  app.use('/api/eval/token', createSlidingWindowRateLimiter(60, windowMs));
+  app.use('/api/auth/login', createSlidingWindowRateLimiter(30, windowMs));
+  app.use('/api/auth/signup', createSlidingWindowRateLimiter(30, windowMs));
+  app.use('/api/genie/chat', createSlidingWindowRateLimiter(30, windowMs));
 
   app.get('/health', async (_req, res) => {
     try {
@@ -52,7 +122,7 @@ export function createApp(options?: CreateAppOptions): Express {
       res.status(200).json(ok({ status: 'ok', db: 'connected' }));
     } catch {
       res.status(503).json(
-        fail('INVALID_ARGUMENTS', 'Database health check failed.', { db: 'disconnected' }),
+        fail('INTERNAL_ERROR', 'Database health check failed.', { db: 'disconnected' }),
       );
     }
   });
@@ -105,7 +175,7 @@ export function createApp(options?: CreateAppOptions): Express {
       return;
     }
 
-    res.status(500).json(fail('INVALID_ARGUMENTS', 'An unexpected internal error occurred.'));
+    res.status(500).json(fail('INTERNAL_ERROR', 'An unexpected internal error occurred.'));
   });
 
   return app;

@@ -12,8 +12,10 @@ export const ERROR_CODES = [
   'CONFIRMATION_EXPIRED',
   'CONFIRMATION_ALREADY_USED',
   'CART_CHANGED',
+  'BUDGET_EXCEEDED',
   'HIGH_VALUE_CONFIRMATION_REQUIRED',
   'ORDER_NOT_CANCELLABLE',
+  'INTERNAL_ERROR',
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -32,8 +34,10 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   CONFIRMATION_EXPIRED: 409,
   CONFIRMATION_ALREADY_USED: 409,
   CART_CHANGED: 409,
+  BUDGET_EXCEEDED: 409,
   HIGH_VALUE_CONFIRMATION_REQUIRED: 409,
   ORDER_NOT_CANCELLABLE: 409,
+  INTERNAL_ERROR: 500,
 };
 
 export interface ApiSuccess<T> {
@@ -108,7 +112,7 @@ export function toErrorResponse(error: unknown): { status: number; body: ApiFail
     body: {
       ok: false,
       error: {
-        code: 'INVALID_ARGUMENTS',
+        code: 'INTERNAL_ERROR',
         message: 'An unexpected internal error occurred.',
         details: {},
       },

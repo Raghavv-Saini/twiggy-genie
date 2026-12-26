@@ -232,29 +232,12 @@ function buildCartMetrics(user: UserRow, loaded: LoadedCart): {
   return { items, totalPrice, etaMinutes, snapshotHash };
 }
 
-function assertRestaurantCityMatchesUser(user: UserRow, restaurant: RestaurantRow): void {
-  if (user.city !== restaurant.city) {
-    throw new AppError(
-      'INVALID_ARGUMENTS',
-      `Restaurant ${restaurant.id} is in ${restaurant.city}, which does not match your delivery city (${user.city}).`,
-      {
-        field: 'city',
-        reason: 'city_mismatch',
-        user_city: user.city,
-        restaurant_city: restaurant.city,
-      },
-    );
-  }
-}
-
 export async function previewOrder(user: UserRow): Promise<OrderPreviewData> {
   const pool = getPool();
   const loaded = await loadUserCart(pool, user.id, false);
   if (loaded === null) {
     throw new AppError('CART_EMPTY', 'Your cart is empty. Add items before previewing an order.');
   }
-
-  assertRestaurantCityMatchesUser(user, loaded.restaurant);
 
   for (const item of loaded.items) {
     assertDishAllowed({
@@ -355,8 +338,21 @@ export async function placeOrder(
       );
     }
 
-    // Step 5: Lock/read cart, validate hash, re-check guardrails & high-value gate.
-    const loaded = await loadUserCart(client, user.id, true);
+    // Step 5: Re-read user row with FOR SHARE so concurrent PATCH /api/profile cannot race.
+    const freshUserResult = await client.query<UserRow>(
+      `SELECT id, email, password_hash, address, city, lat, lng, diet, allergens, default_budget, created_at
+       FROM users
+       WHERE id = $1
+       FOR SHARE`,
+      [user.id],
+    );
+    const freshUser = freshUserResult.rows[0];
+    if (freshUser === undefined) {
+      throw new AppError('UNAUTHORIZED', 'User account no longer exists.');
+    }
+
+    // Lock/read cart, validate hash, re-check guardrails, budget, & high-value gate.
+    const loaded = await loadUserCart(client, freshUser.id, true);
     if (loaded === null) {
       throw new AppError(
         'CART_EMPTY',
@@ -364,7 +360,7 @@ export async function placeOrder(
       );
     }
 
-    const { items, totalPrice, etaMinutes, snapshotHash } = buildCartMetrics(user, loaded);
+    const { items, totalPrice, etaMinutes, snapshotHash } = buildCartMetrics(freshUser, loaded);
     if (snapshotHash !== confirmation.cart_snapshot_hash) {
       throw new AppError(
         'CART_CHANGED',
@@ -373,13 +369,11 @@ export async function placeOrder(
       );
     }
 
-    assertRestaurantCityMatchesUser(user, loaded.restaurant);
-
     for (const item of loaded.items) {
       assertDishAllowed({
         dish: item.dish,
         restaurant: loaded.restaurant,
-        user,
+        user: freshUser,
       });
     }
 
@@ -391,6 +385,22 @@ export async function placeOrder(
         {
           total_price: totalPrice,
           threshold: HIGH_VALUE_THRESHOLD_INR,
+        },
+      );
+    }
+
+    // Budget backstop MUST NOT burn confirmation_id (transaction rolls back).
+    if (
+      freshUser.default_budget !== null &&
+      totalPrice > freshUser.default_budget &&
+      input.budget_override_confirmed !== true
+    ) {
+      throw new AppError(
+        'BUDGET_EXCEEDED',
+        `Order total ₹${totalPrice} exceeds your profile budget of ₹${freshUser.default_budget}. Pass budget_override_confirmed: true to proceed.`,
+        {
+          total_price: totalPrice,
+          default_budget: freshUser.default_budget,
         },
       );
     }

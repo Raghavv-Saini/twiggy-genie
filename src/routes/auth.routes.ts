@@ -54,7 +54,7 @@ export function createAuthRouter(): Router {
 
   router.post('/api/eval/token', async (req, res) => {
     const result = await createEvalTokenUser(req.body);
-    res.status(200).json(ok(result));
+    res.status(200).json({ token: result.token, ok: true, data: result });
   });
 
   return router;

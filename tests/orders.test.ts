@@ -214,13 +214,39 @@ describe('order.service integration (Neon Postgres)', () => {
       'HIGH_VALUE_CONFIRMATION_REQUIRED',
     );
 
-    // Retry with the SAME confirmation_id and high_value_confirmed: true must succeed.
+    // Retry with the SAME confirmation_id and high_value_confirmed + budget_override_confirmed must succeed.
     const placed = await placeOrder(user, {
       confirmation_id: preview.confirmation_id,
       high_value_confirmed: true,
+      budget_override_confirmed: true,
     });
     expect(placed.status).toBe('PLACED');
     expect(placed.total_price).toBe(2500);
+  });
+
+  it('does not burn confirmation_id when total exceeds default_budget and succeeds on retry with budget_override_confirmed', async () => {
+    const user = await createTestUser({ default_budget: 200 });
+    await setUserCart(user.id, regularDishId, 1, 300);
+
+    const preview = await previewOrder(user);
+    expect(preview.exceeds_profile_budget).toBe(true);
+    expect(preview.requires_high_value_confirmation).toBe(false);
+
+    // First attempt without budget_override_confirmed must fail with BUDGET_EXCEEDED without burning confirmation_id.
+    const err = await expectAppError(
+      placeOrder(user, { confirmation_id: preview.confirmation_id }),
+      'BUDGET_EXCEEDED',
+    );
+    expect(err.details?.total_price).toBe(300);
+    expect(err.details?.default_budget).toBe(200);
+
+    // Retry with the SAME confirmation_id and budget_override_confirmed: true must succeed.
+    const placed = await placeOrder(user, {
+      confirmation_id: preview.confirmation_id,
+      budget_override_confirmed: true,
+    });
+    expect(placed.status).toBe('PLACED');
+    expect(placed.total_price).toBe(300);
   });
 
   it('rejects post-preview cart edit with CART_CHANGED', async () => {

@@ -44,32 +44,6 @@ function parseInput<T>(schema: z.ZodType<T>, rawInput: unknown): T {
   return parsed.data;
 }
 
-function extractOptionalVeg(rawInput: unknown): {
-  veg: boolean | undefined;
-  sanitized: unknown;
-} {
-  if (
-    rawInput !== null &&
-    typeof rawInput === 'object' &&
-    !Array.isArray(rawInput) &&
-    'veg' in rawInput
-  ) {
-    const { veg, ...rest } = rawInput as Record<string, unknown>;
-    if (veg === undefined) {
-      return { veg: undefined, sanitized: rest };
-    }
-    if (typeof veg !== 'boolean') {
-      throw new AppError('INVALID_ARGUMENTS', 'veg: Expected boolean.', {
-        field: 'veg',
-        reason: 'invalid_type',
-        expected: 'boolean',
-      });
-    }
-    return { veg, sanitized: rest };
-  }
-  return { veg: undefined, sanitized: rawInput };
-}
-
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
 }
@@ -106,8 +80,7 @@ export async function searchRestaurants(
   user: UserRow,
   rawInput: unknown = {},
 ): Promise<SearchRestaurantsData> {
-  const { veg, sanitized } = extractOptionalVeg(rawInput);
-  const input = parseInput(searchRestaurantsInputSchema, sanitized);
+  const input = parseInput(searchRestaurantsInputSchema, rawInput);
 
   const conditions: string[] = [];
   const params: unknown[] = [];
@@ -131,8 +104,8 @@ export async function searchRestaurants(
     conditions.push(dietClause);
   }
 
-  // Optional REST veg boolean filter
-  if (veg === true) {
+  // Optional veg boolean filter (REST & MCP)
+  if (input.veg === true) {
     conditions.push(`d.veg_type = 'veg'`);
   }
 

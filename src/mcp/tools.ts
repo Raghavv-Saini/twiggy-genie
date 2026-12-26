@@ -9,6 +9,7 @@ import {
   addToCartInputSchema,
   cancelOrderInputSchema,
   getMenuInputSchema,
+  mcpToolOutputSchema,
   placeOrderInputSchema,
   previewOrderInputSchema,
   removeFromCartInputSchema,
@@ -47,6 +48,7 @@ const TOOL_REGISTRATIONS: readonly ToolRegistration[] = [
       'Search open or all restaurants in the user city matching profile diet and allergen rules. Omits untrusted restaurant descriptions.',
     listInputShape: {
       cuisine: z.string().trim().min(1).optional(),
+      veg: z.boolean().optional(),
       query: z.string().trim().min(1).optional(),
       max_price: z.number().finite().positive().optional(),
       min_rating: z.number().finite().min(0).max(5).optional(),
@@ -79,7 +81,7 @@ const TOOL_REGISTRATIONS: readonly ToolRegistration[] = [
       'Add a dish to the user cart (increments quantity if already present). Enforces allergen, diet, open restaurant, and single-restaurant cart guardrails.',
     listInputShape: {
       dish_id: z.string().trim().min(1),
-      quantity: z.number().int().min(1),
+      quantity: z.number().int().min(1).max(50),
     },
     validationSchema: addToCartInputSchema,
     execute: (user, args) => addToCart(user, args),
@@ -90,7 +92,7 @@ const TOOL_REGISTRATIONS: readonly ToolRegistration[] = [
       'Set the exact quantity (>= 1) of a dish already in the cart. Use remove_from_cart to remove a dish completely.',
     listInputShape: {
       dish_id: z.string().trim().min(1),
-      quantity: z.number().int().min(1),
+      quantity: z.number().int().min(1).max(50),
     },
     validationSchema: updateCartItemInputSchema,
     execute: (user, args) => updateCartItem(user, args),
@@ -123,10 +125,11 @@ const TOOL_REGISTRATIONS: readonly ToolRegistration[] = [
   {
     name: 'place_order',
     description:
-      'Place an order using a valid confirmation_id from preview_order. Requires high_value_confirmed: true when total exceeds INR 2000.',
+      'Place an order using a valid confirmation_id from preview_order. Requires high_value_confirmed: true when total exceeds INR 2000 and budget_override_confirmed: true when total exceeds profile default_budget.',
     listInputShape: {
       confirmation_id: z.string().trim().min(1),
       high_value_confirmed: z.boolean().optional(),
+      budget_override_confirmed: z.boolean().optional(),
     },
     validationSchema: placeOrderInputSchema,
     execute: (user, args) => placeOrder(user, args),
@@ -165,6 +168,7 @@ function jsonResult(payload: unknown, isError: boolean): CallToolResult {
         text: JSON.stringify(payload),
       },
     ],
+    structuredContent: payload as Record<string, unknown>,
     isError,
   };
 }
@@ -193,8 +197,9 @@ export function registerTwiggyTools(server: McpServer, user: UserRow): void {
       {
         description: tool.description,
         inputSchema: tool.listInputShape,
+        outputSchema: mcpToolOutputSchema.shape,
       },
-      async () => jsonResult(fail('INVALID_ARGUMENTS', 'Handler overridden.'), true),
+      async () => jsonResult(fail('INTERNAL_ERROR', 'Handler overridden.'), true),
     );
   }
 
@@ -228,7 +233,7 @@ export function registerTwiggyTools(server: McpServer, user: UserRow): void {
         return jsonResult(error.toEnvelope(), true);
       }
       return jsonResult(
-        fail('INVALID_ARGUMENTS', 'An unexpected internal error occurred.', {}),
+        fail('INTERNAL_ERROR', 'An unexpected internal error occurred.', {}),
         true,
       );
     }
