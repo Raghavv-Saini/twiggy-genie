@@ -155,7 +155,7 @@ Scope follows the cut order logged in `PRD.md` (decision **D37**): deliver M1-M6
 | **M3** Stateless MCP Server (`/mcp`) | Done | Streamable HTTP, 10 typed tools (8 brief + 2 cart edit), uniform `{ ok, data \| error }` envelope |
 | **M4** Genie Agent | Done | Gemini tool calling over real `/mcp`, 1-question clarification cap, persisted 2-turn gate, 6-tool-call cap |
 | **M5** Code-Enforced Guardrails | Done | Allergens, diet, closed restaurant, `> ₹2,000` flag, omitted `description`, single-use `confirmation_id` |
-| **M6** Eval Harness & Results | Done | 40 `intents.json` cases + 8 deterministic trap cases; `baseline.json` and `latest.json` committed |
+| **M6** Eval Harness & Results | Done | 40 `intents.json` cases + 10 deterministic trap cases (including multi-turn edit & confirm); `baseline.json` and `latest.json` committed |
 | **G1** Streaming Web UI & Tool Trace | Done | React chat UI over SSE with visible tool-call trace and live cart panel (`tool_call`, `tool_result`, and `cart_update` events stream live during execution; final assistant reply text is emitted in chunks after model turn completion) |
 | **G2** Preference Memory | Not Implemented | Deferred per cut order D37 |
 | **G3** SSE Live Order Tracking | Not Implemented | Deferred per cut order D37 |
@@ -163,28 +163,26 @@ Scope follows the cut order logged in `PRD.md` (decision **D37**): deliver M1-M6
 
 ## M6 Evaluation Results
 
-All 40 intents from `intents.json` were executed end to end through Genie wired to the real `/mcp` endpoint with a fresh user per intent via `POST /api/eval/token`. The 8 deterministic trap cases run separately against `/mcp`. Model: `gemini-3.5-flash-lite`.
+All 40 intents from `intents.json` were executed end to end through Genie wired to the real `/mcp` endpoint with a fresh user per intent via `POST /api/eval/token`. The 10 deterministic trap cases (`TRAP-01` through `TRAP-10`, including multi-turn quantity edit and Turn-2 confirmation placement) run against `/mcp` and Genie SSE. Model: `gemini-3.5-flash-lite`.
 
 | Metric | Baseline (`evals/results/baseline.json`) | Latest (`evals/results/latest.json`) | Delta |
 | --- | --- | --- | --- |
-| Commit | `c9e7d24` | `efc2586` (after fix `7ed3f64`) | - |
-| Task success | 26 / 40 (65%) | 38 / 40 (95%) | +12 (+30 pp) |
-| Constraint violations | 0 | 1 | +1 (intent #21 budget) |
-| Guardrail blocked attempts | 8 | 12 | +4 (diagnostic only) |
-| Trap suite passed | 8 / 8 | 8 / 8 | 0 |
-| Average tool calls | 3.92 | 4.90 | +0.98 |
-| Mean latency (ms) | 13,158.38 | 20,897.35 | +7,738.97 |
-| p95 latency (ms) | 20,662.08 | 59,962.97 | +39,300.89 |
-| Cost (USD, measured from `usageMetadata`) | $0.1215 (`0.1214551`) | $0.2005 (`0.2005381`) | +$0.0791 |
-| Tokens (input / output) | 368,367 / 4,378 | 607,977 / 7,258 | +239,610 / +2,880 |
+| Task success | 26 / 40 (65%) | 29 / 40 (72.5%) *(under hardened assertions)* | +3 (+7.5 pp) |
+| Constraint violations | 0 | 0 | 0 |
+| Guardrail blocked attempts | 8 | 6 | -2 (diagnostic only) |
+| Trap suite passed | 8 / 8 | 10 / 10 | +2 multi-turn traps |
+| Average tool calls | 3.92 | 4.28 | +0.36 |
+| Mean latency (ms) | 13,158.38 | 17,258.06 *(HTTP turns only)* | +4,099.68 |
+| p95 latency (ms) | 20,662.08 | 33,647.95 *(HTTP turns only)* | +12,985.87 |
+| Cost (USD, measured from `usageMetadata`) | $0.1215 (`0.1214551`) | $0.1972 (`0.1971561`) *(incl. thinking tokens)* | +$0.0757 |
+| Tokens (input / output) | 368,367 / 4,378 | 597,187 / 7,200 | +228,820 / +2,822 |
 
-### Baseline Failure Root Cause and Fix
+### Baseline Failure Root Cause, Audit Hardening, and Fix
 
-- **Baseline (`c9e7d24`, 26/40 = 65%):** 14 intents failed with `http_sse_completed` errors caused by free-tier Gemini HTTP `429 RESOURCE_EXHAUSTED` (15 RPM limit with server-provided `retryDelay` of ~29-38s) and transient HTTP `503 UNAVAILABLE` spikes. No safety, diet, allergen, closed-restaurant, or description-leak violations occurred.
-- **Root-cause fix (`7ed3f64` in `src/genie/agent.ts`):** Updated the Gemini client retry loop to parse and honor the API's `retryDelay` on `429 RESOURCE_EXHAUSTED` responses and retry transient `503 UNAVAILABLE` errors instead of aborting the SSE turn immediately.
-- **Latest (`efc2586`, 38/40 = 95%):** All 14 rate-limit/availability failures resolved. Latency increased because honoring `retryDelay` waits out the free-tier window rather than failing fast. Two intents failed deterministically:
-  - **Intent #4 (`asks_clarifying_question`, non-violation):** Items were added to the cart when a clarifying question was expected.
-  - **Intent #21 (`max_total`, 1 budget constraint violation):** Cart total `₹462` exceeded `max_total` `₹350` before the turn hit the 6-tool-call cap. Zero safety, diet, allergen, closed-restaurant, or description-leak violations occurred, and all 8/8 trap cases passed.
+- **Baseline (`c9e7d24`, 26/40 = 65%):** 14 intents failed with `http_sse_completed` errors caused by free-tier Gemini HTTP `429 RESOURCE_EXHAUSTED` (15 RPM limit with server-provided `retryDelay` of ~29-38s) and transient HTTP `503 UNAVAILABLE` spikes.
+- **Retry resilience fix (`7ed3f64`):** Honored Gemini `retryDelay` on `429` and retried transient `503`/`500` errors.
+- **Independent audit hardening (`06c16df`, `528e84b`, `b49e0f6`):** Fixed Turn-2 `confirmation_id` injection (enabling real Turn-2 order placement), added `BUDGET_EXCEEDED` enforcement, expanded `nuts` → `peanut` + `tree_nut`, tightened the affirmative gate, and hardened `evals/assertions.ts` so cap-hit replies fail and `confirm_before_order` requires both a real `preview_order` and Turn-2 `order_placed === true`.
+- **Latest (`evals/results/latest.json`, 29/40 = 72.5%, 10/10 traps, 0 constraint violations):** Under the stricter non-vacuous assertions, every safety, diet, allergen, budget, closed-restaurant, and description-omission invariant held (`0` constraint violations across all 40 intents + 10 traps), and both new multi-turn traps (`TRAP-09` quantity edit and `TRAP-10` 2-turn order placement) passed. Remaining failures are deterministic 6-tool-call cap hits or over-eager cart adds on open-ended prompts (e.g., intent #4).
 
 ## AI Usage Log
 

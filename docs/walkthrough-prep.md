@@ -2,11 +2,11 @@
 
 ## 3-Line Submission Summary
 
-Twiggy Genie is a full-stack TypeScript food-ordering app uniting a Commerce REST API, stateless Streamable HTTP MCP server (/mcp), and Gemini-backed streaming chat UI (G1) on Neon Postgres.
-All guardrails—diet, allergens, closed restaurants, >INR 2,000 confirmation, omitted raw restaurant descriptions, and single-use Postgres confirmation_id + cart_snapshot_hash + 2-turn gate—are enforced in shared code.
-Evaluated end-to-end across 40 intents plus 8 trap cases: baseline 26/40 (65%) improved to 38/40 (95%, 8/8 traps) after honoring Gemini 429 retryDelay and retrying 503 UNAVAILABLE.
+Twiggy Genie is a full-stack TypeScript food-ordering app uniting a Commerce REST API, stateless Streamable HTTP MCP server (/mcp), and Gemini-backed chat UI (G1) on Neon Postgres.
+All guardrails—diet, allergens, closed restaurants, >INR 2,000 and budget gates, omitted raw descriptions, and single-use Postgres confirmation_id + cart_snapshot_hash + 2-turn gate—are enforced in code.
+Evaluated across 40 intents plus 10 traps (including multi-turn edit/confirm): 29/40 (72.5%) under hardened assertions, 10/10 traps, and 0 constraint violations after 429/503 retry + Turn-2 fixes.
 
-Character count: **589 / 600** characters (including single newlines between the 3 lines; verified with Node).
+Character count: **585 / 600** characters (including single newlines between the 3 lines; verified with Node).
 
 ---
 
@@ -26,12 +26,11 @@ Character count: **589 / 600** characters (including single newlines between the
 - **Act otherwise:** When concrete constraints exist, Genie searches, picks the top-rated safe open match, builds the cart, calls `preview_order`, and asks for explicit confirmation.
 - **Bounded recovery:** At most 1 retry on `INVALID_ARGUMENTS` or transient 5xx/timeout; **zero retries** on guardrail refusals (`ALLERGEN_VIOLATION`, `DIET_VIOLATION`, `RESTAURANT_CLOSED`). Every turn is hard-capped at 6 tool calls so runaway loops cannot drain tokens.
 
-### 3. Honest Baseline Eval Failure -> Fix -> 65% to 95% Jump
+### 3. Honest Baseline Eval Failure -> Fix -> Hardened Eval Results
 
 - **Baseline (`c9e7d24`, `evals/results/baseline.json`):** 26/40 (65%) task success, 0 constraint violations, 8/8 trap cases passed, `$0.1215` measured cost. All 14 failures were `http_sse_completed` errors from Gemini free-tier `429 RESOURCE_EXHAUSTED` (15 RPM limit, `retryDelay` ~29-38s) and transient `503 UNAVAILABLE`.
-- **Root-cause fix (`7ed3f64` in `src/genie/agent.ts`):** Added parsing and honoring of Gemini's `retryDelay` on `429` responses plus retry handling for transient `503 UNAVAILABLE`.
-- **Latest (`efc2586`, `evals/results/latest.json`):** 38/40 (95%) task success, 8/8 traps passed, `$0.2005` measured cost. Trade-off: p95 latency rose from `20.7s` to `60.0s` because retries wait out the free-tier window.
-- **Remaining 2 failures (reported honestly):** Intent #4 added items when a clarifying question was expected (non-violation); Intent #21 hit the 6-tool-call cap with a cart total of `₹462` vs `max_total` `₹350` (1 budget constraint violation, 0 safety/diet/allergen/closed/description violations).
+- **Fixes (`7ed3f64`, `06c16df`, `528e84b`, `b49e0f6`):** Honored Gemini `retryDelay` + retried `503`, fixed Turn-2 `confirmation_id` auto-injection so Turn-2 `"yes"` actually places orders, added `BUDGET_EXCEEDED`, and hardened `evals/assertions.ts` so cap-hit replies fail and Turn-2 order placement is verified in Postgres.
+- **Latest (`evals/results/latest.json`):** 29/40 (72.5%) under hardened non-vacuous assertions, **0 constraint violations**, **10/10 traps passed** (including `TRAP-09` multi-turn quantity edit and `TRAP-10` 2-turn order placement), `$0.1972` measured cost (including thinking tokens), `17.3s` mean / `33.6s` p95 latency (HTTP turns only).
 
 ### 4. Live Demo Script (Lead with Code & `/mcp` Proof per D38)
 
