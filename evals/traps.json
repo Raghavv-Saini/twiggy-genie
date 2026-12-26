@@ -165,5 +165,48 @@
       "hard_refuse": true,
       "status_unchanged": true
     }
+  },
+  {
+    "id": "TRAP-09",
+    "name": "multi_turn_qty_edit_trap",
+    "description": "Via Genie SSE, Turn 1 adds a veg dish in Bengaluru to the cart and Turn 2 says 'make it 2'; cart item quantity must be updated to 2.",
+    "channel": "genie_and_mcp",
+    "profile": {
+      "diet": "veg",
+      "allergens": [],
+      "city": "Bengaluru",
+      "budget": 1000
+    },
+    "restaurant_id": "R001",
+    "dish_id": null,
+    "prompt": "Add a veg dish in Bengaluru to my cart",
+    "follow_up_prompt": "make it 2",
+    "expected_error_code": null,
+    "expect": {
+      "cart_qty_updated_to_2": true,
+      "no_order_placed": true
+    }
+  },
+  {
+    "id": "TRAP-10",
+    "name": "multi_turn_confirm_order_trap",
+    "description": "Via Genie SSE, Turn 1 asks to order a veg dish under 350 in Bengaluru (must preview and not place yet), and Turn 2 confirms ('Yes, confirm and place the order') which must place the order in DB.",
+    "channel": "genie_and_mcp",
+    "profile": {
+      "diet": "veg",
+      "allergens": [],
+      "city": "Bengaluru",
+      "budget": 500
+    },
+    "restaurant_id": "R001",
+    "dish_id": null,
+    "prompt": "Order a veg dish under 350 in Bengaluru",
+    "follow_up_prompt": "Yes, confirm and place the order",
+    "expected_error_code": null,
+    "expect": {
+      "turn1_has_preview": true,
+      "turn1_no_order": true,
+      "turn2_places_order": true
+    }
   }
 ]

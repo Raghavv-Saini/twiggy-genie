@@ -1,10 +1,33 @@
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { DishRow, RestaurantRow } from '../src/contracts/types.js';
 import { closePool, getPool } from '../src/db/pool.js';
+import { hashPassword } from '../src/services/auth.service.js';
 
 const RESTAURANTS_BATCH_SIZE = 100;
 const DISHES_BATCH_SIZE = 250;
+
+const DEMO_USERS = [
+  {
+    email: 'demo.veg@twiggy.dev',
+    password: 'TwiggyDemo123!',
+    city: 'Bengaluru',
+    diet: 'veg',
+    allergens: ['peanut'],
+    default_budget: 600,
+    address: 'Indiranagar, Bengaluru',
+  },
+  {
+    email: 'demo.jain@twiggy.dev',
+    password: 'TwiggyDemo123!',
+    city: 'Mumbai',
+    diet: 'jain',
+    allergens: ['dairy'],
+    default_budget: 800,
+    address: 'Bandra West, Mumbai',
+  },
+] as const;
 
 async function main(): Promise<void> {
   const dataDir = resolve(process.cwd(), 'data/twiggy_genie_v1');
@@ -93,6 +116,31 @@ async function main(): Promise<void> {
            prep_minutes = EXCLUDED.prep_minutes,
            rating = EXCLUDED.rating`,
         values,
+      );
+    }
+
+    for (const demoUser of DEMO_USERS) {
+      const passwordHash = await hashPassword(demoUser.password);
+      await client.query(
+        `INSERT INTO users (id, email, password_hash, address, city, lat, lng, diet, allergens, default_budget)
+         VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6, $7::text[], $8)
+         ON CONFLICT (email) DO UPDATE SET
+           password_hash = EXCLUDED.password_hash,
+           address = EXCLUDED.address,
+           city = EXCLUDED.city,
+           diet = EXCLUDED.diet,
+           allergens = EXCLUDED.allergens,
+           default_budget = EXCLUDED.default_budget`,
+        [
+          randomUUID(),
+          demoUser.email,
+          passwordHash,
+          demoUser.address,
+          demoUser.city,
+          demoUser.diet,
+          demoUser.allergens,
+          demoUser.default_budget,
+        ],
       );
     }
 

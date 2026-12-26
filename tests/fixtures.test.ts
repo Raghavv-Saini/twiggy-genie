@@ -24,7 +24,7 @@ describe("T4 fixtures and architecture diagram", () => {
     }
   });
 
-  it("traps.json contains 8 valid traps referencing real restaurant and dish IDs", () => {
+  it("traps.json contains 10 valid traps referencing real restaurant and dish IDs", () => {
     const restaurants = readJson<Array<{ id: string; is_open: boolean }>>(
       "data/twiggy_genie_v1/restaurants.json"
     );
@@ -45,7 +45,7 @@ describe("T4 fixtures and architecture diagram", () => {
     const restaurantIds = new Set(restaurants.map((r) => r.id));
     const dishIds = new Set(dishes.map((d) => d.id));
 
-    expect(traps).toHaveLength(8);
+    expect(traps).toHaveLength(10);
     for (const trap of traps) {
       expect(trap.id).toBeTruthy();
       expect(trap.name).toBeTruthy();
@@ -80,7 +80,7 @@ describe("T4 fixtures and architecture diagram", () => {
       expect(rate.source_url).toMatch(/^https:\/\//);
     }
 
-    console.log(`traps=8 pricing_models>=${entries.length}`);
+    console.log(`traps=10 pricing_models>=${entries.length}`);
   });
 
   it("docs/architecture-diagram.mmd is non-empty valid Mermaid flowchart", () => {

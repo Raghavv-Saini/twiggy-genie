@@ -4,8 +4,8 @@ services:
     runtime: node
     plan: free
     region: singapore
-    buildCommand: npm ci && npm run build && npm --prefix web ci && npm run build:web
-    startCommand: npm run db:migrate && npm start
+    buildCommand: npm ci --include=dev && npm run build && npm --prefix web ci --include=dev && npm run build:web
+    startCommand: node dist/scripts/migrate.js && node dist/scripts/seed.js && npm start
     healthCheckPath: /health
     # PORT is injected automatically by Render at runtime.
     envVars:
