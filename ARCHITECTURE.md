@@ -96,3 +96,17 @@ Decision IDs refer to the Decision Log in [`PRD.md`](PRD.md).
 - **Decision:** Use `gemini-3.5-flash-lite` with bounded retries in `src/genie/agent.ts` (parsing and honoring Gemini's `retryDelay` on `429 RESOURCE_EXHAUSTED` and retrying transient `503 UNAVAILABLE`), while capping tool calls at 6 per turn and allowing zero retries on guardrail refusals.
 - **Why:** Keeps eval and demo costs near zero on the free tier. Baseline eval (`c9e7d24`, 26/40 = 65%) failed on 14 intents strictly due to `429`/`503` errors; commit `7ed3f64` fixed this and lifted task success to 38/40 (95%) in `efc2586`.
 - **Trade-off:** Waiting out `retryDelay` increases mean and p95 latency during bursty eval runs (p95 rose from `20.7s` to `60.0s`).
+
+## Audit Hardening (Commits `06c16df`, `528e84b`, `b49e0f6`)
+
+Following an independent adversarial audit, the following hardening measures were implemented:
+
+- **Typed MCP `outputSchema` + `structuredContent` (H1):** MCP tool responses declare typed `outputSchema` definitions and return `structuredContent` alongside text payloads so strict MCP clients can validate and consume structured results directly.
+- **Turn-2 server-side `confirmation_id` injection + `[CONVERSATION_STATE]` context (C4):** On Turn 2 confirmation, the server injects the persisted `pending_confirmation_id` server-side instead of trusting model-echoed IDs, and provides a `[CONVERSATION_STATE]` context block so the agent accurately tracks active preview/high-value state.
+- **Tightened affirmative gate with stale preview cleanup (H4):** Explicit affirmative confirmation matching is tightened to avoid false positives, and stale `pending_confirmation_id` / preview state is cleared when expired, invalidated, or superseded.
+- **Per-dish guardrail no-retry key (M2):** Guardrail refusal deduplication is keyed per dish (not just per error code) so a refusal on one dish prevents immediate retry of that same dish while still allowing the agent to try a different safe dish.
+- **`nuts` -> `peanut` + `tree_nut` expansion (M3):** Allergen normalization expands the generic `nuts` term to both `peanut` and `tree_nut` so broader user allergies are enforced conservatively across dishes.
+- **`BUDGET_EXCEEDED` backstop (H7):** A server-side `BUDGET_EXCEEDED` guardrail backstop enforces user/intent budget limits in code rather than relying solely on prompt compliance.
+- **Sliding-window rate limiting + security headers (H6/L2):** Express applies sliding-window rate limiting and standard security headers across API endpoints.
+- **`FOR SHARE` profile re-read inside `placeOrder` (L6):** `placeOrder` re-reads the user's profile with `FOR SHARE` inside the order transaction so concurrent diet/allergen profile updates cannot race past order placement.
+- **Static `is_open` flag trade-off (L11):** Restaurant availability uses the dataset's static `is_open` boolean rather than parsing `open_hours` strings against wall-clock time; this keeps behavior deterministic across evals and demos at the cost of ignoring time-of-day hours.

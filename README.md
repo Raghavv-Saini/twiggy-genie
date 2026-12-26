@@ -5,6 +5,8 @@ Twiggy Genie is a single-service TypeScript application combining a food-orderin
 ## Live Demo
 
 - **Deployment target:** Render Free Web Service configured via [`render.yaml`](render.yaml) (Node runtime, `plan: free`, `region: singapore`, health check at `/health`).
+- **Build command:** `npm ci --include=dev && npm run build && npm --prefix web ci --include=dev && npm run build:web`
+- **Start command:** `node dist/scripts/migrate.js && node dist/scripts/seed.js && npm start`
 - **Live URL:** `<RENDER_APP_URL>` *(replace with the deployed Render URL after provisioning `DATABASE_URL`, `GEMINI_API_KEY`, and `APP_BASE_URL` in Render).*
 - **Cold-start note:** Render free-tier services sleep after ~15 minutes of inactivity (~30-50s first wake-up). All sessions, carts, `confirmation_id` records, and timestamp-derived order states persist in Neon Postgres across cold starts.
 - **Smoke test against live URL:**
@@ -45,6 +47,15 @@ npm install && npm --prefix web install && npm run db:migrate && npm run db:seed
 
 The server listens on `http://localhost:3000` (or `PORT`) and serves the built React UI, Commerce REST API, `/api/genie/chat` SSE endpoint, and `/mcp`.
 
+## Test Logins
+
+`scripts/seed.ts` seeds two demo accounts for local and deployed testing:
+
+| Email | Password | City | Diet | Allergen | Default Budget |
+| --- | --- | --- | --- | --- | --- |
+| `demo.veg@twiggy.dev` | `TwiggyDemo123!` | Bengaluru | `veg` | `peanut` | ₹600 |
+| `demo.jain@twiggy.dev` | `TwiggyDemo123!` | Mumbai | `jain` | `dairy` | ₹800 |
+
 ## Obtaining an MCP Bearer Token
 
 `/mcp` is a stateless Streamable HTTP endpoint (`POST /mcp`; `GET` and `DELETE` return `405 Method Not Allowed`). Every request requires an active `Authorization: Bearer <token>` stored SHA-256-hashed in `user_tokens`.
@@ -65,7 +76,13 @@ curl -s -X POST http://localhost:3000/api/eval/token \
 Response:
 
 ```json
-{ "token": "<opaque-bearer-token>" }
+{
+  "token": "<opaque-bearer-token>",
+  "ok": true,
+  "data": {
+    "token": "<opaque-bearer-token>"
+  }
+}
 ```
 
 ### 2. Call `/mcp` (Streamable HTTP)
@@ -87,6 +104,44 @@ curl -s -X POST http://localhost:3000/mcp \
 
 For **MCP Inspector**, select the **Streamable HTTP** transport, point the URL to `<APP_BASE_URL>/mcp`, and add the custom header `Authorization: Bearer <opaque-bearer-token>`.
 
+### Claude Desktop / Cursor MCP Config
+
+Connect directly to the stateless Streamable HTTP `/mcp` endpoint with your bearer token:
+
+**Streamable HTTP URL + header (Cursor / clients with native Streamable HTTP support):**
+
+```json
+{
+  "mcpServers": {
+    "twiggy-genie": {
+      "url": "<APP_BASE_URL>/mcp",
+      "headers": {
+        "Authorization": "Bearer <opaque-bearer-token>"
+      }
+    }
+  }
+}
+```
+
+**Via `mcp-remote` (Claude Desktop / stdio-only MCP hosts):**
+
+```json
+{
+  "mcpServers": {
+    "twiggy-genie": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "<APP_BASE_URL>/mcp",
+        "--header",
+        "Authorization: Bearer <opaque-bearer-token>"
+      ]
+    }
+  }
+}
+```
+
 Exposed MCP tools (10 total): `search_restaurants`, `get_menu`, `add_to_cart`, `update_cart_item`, `remove_from_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`.
 
 ## Feature Status Table
@@ -101,7 +156,7 @@ Scope follows the cut order logged in `PRD.md` (decision **D37**): deliver M1-M6
 | **M4** Genie Agent | Done | Gemini tool calling over real `/mcp`, 1-question clarification cap, persisted 2-turn gate, 6-tool-call cap |
 | **M5** Code-Enforced Guardrails | Done | Allergens, diet, closed restaurant, `> ₹2,000` flag, omitted `description`, single-use `confirmation_id` |
 | **M6** Eval Harness & Results | Done | 40 `intents.json` cases + 8 deterministic trap cases; `baseline.json` and `latest.json` committed |
-| **G1** Streaming Web UI & Tool Trace | Done | React chat UI over SSE with visible tool-call trace and live cart panel |
+| **G1** Streaming Web UI & Tool Trace | Done | React chat UI over SSE with visible tool-call trace and live cart panel (`tool_call`, `tool_result`, and `cart_update` events stream live during execution; final assistant reply text is emitted in chunks after model turn completion) |
 | **G2** Preference Memory | Not Implemented | Deferred per cut order D37 |
 | **G3** SSE Live Order Tracking | Not Implemented | Deferred per cut order D37 |
 | **Bonus** (Voice, Hinglish, Group Orders, Time/Weather) | Not Implemented | Deferred per cut order D37 |
@@ -135,6 +190,8 @@ All 40 intents from `intents.json` were executed end to end through Genie wired 
 
 This repository was built with honest, transparent AI-assisted engineering:
 
-- **Orchestrator & execution:** Antigravity orchestrator coordinating Helium sub-agents for scoped ticket execution.
+- **Orchestrator:** Antigravity orchestrator coordinating planning, integration, and verification.
+- **Ticket implementation:** Gemini Helium (Low/Medium) sub-agents for scoped feature and fix tickets.
+- **Independent adversarial audit:** Claude Sonnet 5.5 (High) for adversarial review uncovering the hardening items addressed in commits `06c16df`, `528e84b`, and `b49e0f6`.
 - **Skills used:** Addy Osmani agent skills under `.agents/skills/` (including `ao-documentation-and-adrs` for documentation structure, ADR traceability, and factual verification).
 - **Verification discipline:** All evaluation metrics in this README are copied directly from the committed raw artifacts (`evals/results/baseline.json` and `evals/results/latest.json`). No results, scores, or fixes were fabricated or altered.
