@@ -16,10 +16,11 @@ import type {
   UserRow,
 } from '../contracts/types.js';
 import { getPool } from '../db/pool.js';
+import { viewCart } from '../services/cart.service.js';
 import { createGenieMcpClient, type McpToolDefinition } from './mcp-client.js';
 import { buildSystemPrompt, wrapUntrustedToolResult } from './prompt.js';
 
-export const DEFAULT_GEMINI_MODEL_ID = 'gemini-2.5-flash-lite';
+export const DEFAULT_GEMINI_MODEL_ID = 'gemini-3.5-flash-lite';
 export const MAX_TOOL_CALLS_PER_TURN = 6;
 export const MAX_MODEL_STEPS_PER_TURN = 10;
 export const MAX_GEMINI_429_RETRIES = 3;
@@ -43,8 +44,10 @@ const CART_MUTATING_TOOLS = new Set<string>([
   'remove_from_cart',
 ]);
 
+const NO_PROBLEM_IDIOM_PATTERN = /\bno\s+(?:problem|worries)\b/gi;
+
 const NEGATION_PATTERN =
-  /\b(no|nope|nah|don't|dont|do not|cancel|stop|wait|hold on|never|change|instead|actually|not yet)\b/i;
+  /(?:\b(?:not|never\s*mind|never|can't|cant|won't|wont|wouldn't|shouldn't|isn't|don't|dont|do not|no|nope|nah|cancel|stop|wait|hold|change|swap|remove|instead|different|actually|add|show|menu|search|what\s+else)\b|n't\b)/i;
 
 const AFFIRMATIVE_PATTERN =
   /\b(yes|yeah|yep|yup|confirm|confirmed|go ahead|place (?:it|the order|my order|order)|proceed|looks good|approve|approved|do it|ok|okay|sure)\b/i;
@@ -53,8 +56,28 @@ export function isExplicitAffirmativeConfirmation(message: string): boolean {
   const trimmed = message.trim();
   if (trimmed.length === 0) return false;
   if (trimmed.includes('?')) return false;
-  if (NEGATION_PATTERN.test(trimmed)) return false;
+  const withoutIdioms = trimmed.replace(NO_PROBLEM_IDIOM_PATTERN, '');
+  if (NEGATION_PATTERN.test(withoutIdioms)) return false;
   return AFFIRMATIVE_PATTERN.test(trimmed);
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.keys(record)
+        .sort()
+        .map((key) => [key, canonicalizeValue(record[key])]),
+    );
+  }
+  return value;
+}
+
+function guardrailKeyForToolCall(toolName: string, args: Record<string, unknown>): string {
+  return `${toolName}:${JSON.stringify(canonicalizeValue(args))}`;
 }
 
 export interface GenieUsageMetadata {
@@ -129,6 +152,7 @@ export interface RunGenieTurnParams {
   conversationId?: string;
   mcpBaseUrl: string;
   modelRunner?: GenieModelRunner;
+  abortSignal?: AbortSignal;
   onEvent: (event: GenieAgentSseEvent) => void;
 }
 
@@ -224,7 +248,9 @@ function createDefaultGeminiRunner(apiKey: string): GenieModelRunner {
 
         const usageMeta = response.usageMetadata;
         const inputTokens = usageMeta?.promptTokenCount ?? 0;
-        const outputTokens = usageMeta?.candidatesTokenCount ?? 0;
+        const thoughtsTokens =
+          (usageMeta as { thoughtsTokenCount?: number } | undefined)?.thoughtsTokenCount ?? 0;
+        const outputTokens = (usageMeta?.candidatesTokenCount ?? 0) + thoughtsTokens;
         const totalTokens = usageMeta?.totalTokenCount ?? inputTokens + outputTokens;
 
         return {
@@ -391,7 +417,7 @@ function emitChunkedTokens(text: string, onEvent: (event: GenieAgentSseEvent) =>
 }
 
 export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenieTurnResult> {
-  const { user, authToken, message, conversationId, mcpBaseUrl, onEvent } = params;
+  const { user, authToken, message, conversationId, mcpBaseUrl, abortSignal, onEvent } = params;
   const env = getEnv();
   const modelId = env.geminiModelId ?? DEFAULT_GEMINI_MODEL_ID;
   const modelRunner =
@@ -428,6 +454,9 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
   let pendingConfirmationId = state.pending_confirmation_id;
   let pendingPreviewTurn = state.pending_preview_turn;
   let pendingHighValue = state.pending_high_value;
+  const hadPendingPreviewBeforeTurn =
+    pendingConfirmationId !== null && pendingPreviewTurn !== null;
+  let placedOrPreviewedThisTurn = false;
 
   // Persist user message immediately.
   await pool.query(
@@ -455,7 +484,25 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
   const guardrailBlockedTools = new Set<string>();
   const retryableAttemptsByTool = new Map<string, number>();
 
-  const systemPrompt = buildSystemPrompt(user);
+  let cartSummary: string | null = null;
+  try {
+    const cartRes = await viewCart(user);
+    if (cartRes.cart) {
+      const itemsText = cartRes.cart.items
+        .map((item) => `${item.quantity}x ${item.name}`)
+        .join(', ');
+      cartSummary = `${cartRes.cart.restaurant_name} (${itemsText}), total INR ${cartRes.cart.total_price}`;
+    }
+  } catch {
+    // Non-fatal: continue without live cart summary if lookup fails.
+  }
+
+  const systemPrompt = buildSystemPrompt(user, {
+    confirmationId: pendingConfirmationId,
+    previewTurn: pendingPreviewTurn,
+    highValue: pendingHighValue,
+    cartSummary,
+  });
   const contents: Content[] = [
     ...buildInitialContents(priorMessages),
     { role: 'user', parts: [{ text: message }] },
@@ -466,6 +513,17 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
     const functionDeclarations = mcpToolsToFunctionDeclarations(mcpTools);
 
     for (let stepIndex = 0; stepIndex < MAX_MODEL_STEPS_PER_TURN; stepIndex++) {
+      if (abortSignal?.aborted) {
+        return {
+          conversation_id: conversation.id,
+          turn_index: currentTurn,
+          reply: finalReply,
+          tool_calls: executedToolCalls,
+          tool_trace: toolTrace,
+          usage: totalUsage,
+        };
+      }
+
       const modelOutput = await modelRunner({
         systemPrompt,
         contents,
@@ -510,6 +568,17 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
       const functionResponseParts: Part[] = [];
 
       for (const call of functionCalls) {
+        if (abortSignal?.aborted) {
+          return {
+            conversation_id: conversation.id,
+            turn_index: currentTurn,
+            reply: finalReply,
+            tool_calls: executedToolCalls,
+            tool_trace: toolTrace,
+            usage: totalUsage,
+          };
+        }
+
         if (executedToolCalls >= MAX_TOOL_CALLS_PER_TURN) {
           cappedByToolLimit = true;
           break;
@@ -518,6 +587,7 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
         const callId = call.id ?? crypto.randomUUID();
         const toolName = call.name;
         let toolArgs: Record<string, unknown> = { ...(call.args ?? {}) };
+        const guardrailKey = guardrailKeyForToolCall(toolName, toolArgs);
 
         onEvent({
           event: 'tool_call',
@@ -531,12 +601,12 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
           | undefined;
         let durationMs = 0;
 
-        // Enforce 0 retries on guardrail refusals within the same turn.
-        if (guardrailBlockedTools.has(toolName)) {
+        // Enforce 0 retries on guardrail refusals within the same turn (per tool + canonical args).
+        if (guardrailBlockedTools.has(guardrailKey)) {
           executedToolCalls += 1;
           resultError = {
             code: 'GUARDRAIL_NO_RETRY',
-            message: `Tool ${toolName} was already refused by a safety guardrail in this turn and will not be retried.`,
+            message: `Tool ${toolName} with these arguments was already refused by a safety guardrail in this turn and will not be retried.`,
           };
         } else if (
           (retryableAttemptsByTool.get(toolName) ?? 0) >= 2
@@ -586,10 +656,9 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
               },
             };
           } else {
-            // Allowed on next affirmative turn: inject high_value_confirmed if required.
-            if (!toolArgs.confirmation_id && pendingConfirmationId) {
-              toolArgs = { ...toolArgs, confirmation_id: pendingConfirmationId };
-            }
+            // Allowed on next affirmative turn: always overwrite confirmation_id with server-persisted id
+            // so a hallucinated/missing id from the model never causes CONFIRMATION_INVALID.
+            toolArgs = { ...toolArgs, confirmation_id: pendingConfirmationId };
             if (pendingHighValue) {
               toolArgs = { ...toolArgs, high_value_confirmed: true };
             }
@@ -615,6 +684,7 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
           if (toolName === 'preview_order' && resultData && typeof resultData === 'object') {
             const preview = resultData as Partial<OrderPreviewData>;
             if (typeof preview.confirmation_id === 'string') {
+              placedOrPreviewedThisTurn = true;
               pendingConfirmationId = preview.confirmation_id;
               pendingPreviewTurn = currentTurn;
               pendingHighValue = Boolean(preview.requires_high_value_confirmation);
@@ -629,6 +699,9 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
               );
             }
           } else if (CART_MUTATING_TOOLS.has(toolName) || toolName === 'place_order') {
+            if (toolName === 'place_order') {
+              placedOrPreviewedThisTurn = true;
+            }
             pendingConfirmationId = null;
             pendingPreviewTurn = null;
             pendingHighValue = false;
@@ -644,7 +717,7 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
           }
         } else if (resultError) {
           if (NON_RETRYABLE_GUARDRAIL_CODES.has(resultError.code)) {
-            guardrailBlockedTools.add(toolName);
+            guardrailBlockedTools.add(guardrailKey);
           } else if (RETRYABLE_ONCE_CODES.has(resultError.code)) {
             retryableAttemptsByTool.set(
               toolName,
@@ -729,6 +802,20 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
         JSON.stringify(toolTrace),
       ],
     );
+
+    // Clear stale pending preview state if a preview existed before this turn
+    // and neither place_order nor a new preview_order succeeded during this turn.
+    if (hadPendingPreviewBeforeTurn && !placedOrPreviewedThisTurn && pendingConfirmationId !== null) {
+      await pool.query(
+        `UPDATE genie_conversations
+         SET pending_confirmation_id = NULL,
+             pending_preview_turn = NULL,
+             pending_high_value = false,
+             updated_at = now()
+         WHERE id = $1`,
+        [conversation.id],
+      );
+    }
 
     await pool.query(
       `UPDATE genie_conversations SET updated_at = now() WHERE id = $1`,

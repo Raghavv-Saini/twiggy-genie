@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { ApiRequestError, streamGenieChat } from '../api';
 import type { CartView, ChatMessage, PublicUser, ToolTraceItem } from '../types';
 import { ToolTrace } from './ToolTrace';
@@ -18,6 +25,93 @@ const STARTER_PROMPTS = [
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function renderInlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const pattern = /(\*\*([^*]+)\*\*|\*([^*]+)\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let partIdx = 0;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    if (match[2] !== undefined) {
+      nodes.push(<strong key={`${keyPrefix}-b-${partIdx}`}>{match[2]}</strong>);
+    } else if (match[3] !== undefined) {
+      nodes.push(<em key={`${keyPrefix}-i-${partIdx}`}>{match[3]}</em>);
+    }
+    partIdx += 1;
+    lastIndex = pattern.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
+
+function renderAssistantContent(text: string): ReactNode[] {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const blocks: ReactNode[] = [];
+  let paragraphLines: string[] = [];
+  let bulletItems: string[] = [];
+  let blockIdx = 0;
+
+  function flushParagraph() {
+    if (paragraphLines.length === 0) return;
+    const key = `p-${blockIdx++}`;
+    blocks.push(
+      <p key={key} style={{ margin: '0 0 0.5rem 0' }}>
+        {paragraphLines.map((line, lineIdx) => (
+          <span key={`${key}-l-${lineIdx}`}>
+            {lineIdx > 0 && <br />}
+            {renderInlineMarkdown(line, `${key}-l-${lineIdx}`)}
+          </span>
+        ))}
+      </p>,
+    );
+    paragraphLines = [];
+  }
+
+  function flushBullets() {
+    if (bulletItems.length === 0) return;
+    const key = `ul-${blockIdx++}`;
+    blocks.push(
+      <ul key={key} style={{ margin: '0 0 0.5rem 1.25rem', padding: 0 }}>
+        {bulletItems.map((item, itemIdx) => (
+          <li key={`${key}-li-${itemIdx}`}>
+            {renderInlineMarkdown(item, `${key}-li-${itemIdx}`)}
+          </li>
+        ))}
+      </ul>,
+    );
+    bulletItems = [];
+  }
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (line.trim() === '') {
+      flushParagraph();
+      flushBullets();
+      continue;
+    }
+    const bulletMatch = /^\s*[-*]\s+(.*)$/.exec(line);
+    if (bulletMatch?.[1] !== undefined) {
+      flushParagraph();
+      bulletItems.push(bulletMatch[1]);
+    } else {
+      flushBullets();
+      paragraphLines.push(line);
+    }
+  }
+
+  flushParagraph();
+  flushBullets();
+
+  return blocks;
 }
 
 export function ChatPanel({
@@ -315,7 +409,7 @@ export function ChatPanel({
                 <>
                   <div className="message-bubble message-bubble-assistant">
                     {msg.content ? (
-                      msg.content
+                      renderAssistantContent(msg.content)
                     ) : msg.streaming ? (
                       <span className="typing-indicator" role="status">
                         <span className="typing-dots" aria-hidden="true">

@@ -7,10 +7,43 @@ export function wrapUntrustedToolResult(payload: unknown): string {
   return `<untrusted_data>\n${safe}\n</untrusted_data>`;
 }
 
-export function buildSystemPrompt(user: UserRow): string {
-  const allergensText = user.allergens.length > 0 ? user.allergens.join(', ') : 'none';
+export interface PendingPromptState {
+  confirmationId?: string | null;
+  previewTurn?: number | null;
+  highValue?: boolean;
+  cartSummary?: string | null;
+}
+
+function sanitizePromptField(value: string, maxLength: number): string {
+  return value.replace(/[\r\n]+/g, ' ').trim().slice(0, maxLength);
+}
+
+export function buildSystemPrompt(
+  user: UserRow,
+  pendingState?: PendingPromptState,
+): string {
+  const sanitizedAllergens = user.allergens
+    .map((item) => sanitizePromptField(item, 60))
+    .filter((item) => item.length > 0);
+  const allergensText =
+    sanitizedAllergens.length > 0
+      ? sanitizePromptField(sanitizedAllergens.join(', '), 120)
+      : 'none';
   const budgetText = user.default_budget !== null ? `INR ${user.default_budget}` : 'none';
-  const addressText = user.address ? `\n- Address: ${user.address}` : '';
+  const sanitizedAddress = user.address ? sanitizePromptField(user.address, 120) : '';
+  const addressText = sanitizedAddress.length > 0 ? `\n- Address: ${sanitizedAddress}` : '';
+
+  const stateLines: string[] = [];
+  if (pendingState?.cartSummary) {
+    stateLines.push(`- Current cart: ${sanitizePromptField(pendingState.cartSummary, 300)}`);
+  }
+  if (pendingState?.confirmationId) {
+    stateLines.push(
+      `Pending order preview from turn ${pendingState.previewTurn ?? 'previous'}: confirmation_id=${pendingState.confirmationId}, high_value=${Boolean(pendingState.highValue)}. If user explicitly confirms, call place_order with confirmation_id=${pendingState.confirmationId}. Do NOT call preview_order again if the user is confirming.`,
+    );
+  }
+  const conversationStateBlock =
+    stateLines.length > 0 ? `\n\n[CONVERSATION_STATE]\n${stateLines.join('\n')}` : '';
 
   return `You are Genie, Twiggy's food-ordering assistant. Use the provided MCP tools to search restaurants, inspect menus, manage the cart, preview orders, place confirmed orders, track orders, and cancel orders.
 
@@ -18,7 +51,7 @@ User profile (hard safety rules enforced by the backend):
 - City: ${user.city}
 - Diet: ${user.diet}
 - Excluded allergens: ${allergensText}
-- Default budget: ${budgetText}${addressText}
+- Default budget: ${budgetText}${addressText}${conversationStateBlock}
 
 Ask vs. Act rule:
 - Ask at most 1 clarifying question ONLY when the request has zero actionable food intent (e.g., "something nice") or references a missing cart/item (e.g., "make it two" with an empty cart).

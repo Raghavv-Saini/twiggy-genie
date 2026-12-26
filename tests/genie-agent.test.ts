@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { GenieMessageRow } from '../src/contracts/types.js';
 import { closePool, getPool } from '../src/db/pool.js';
 import {
+  isExplicitAffirmativeConfirmation,
   MAX_TOOL_CALLS_PER_TURN,
   type GenieModelRunner,
   type GenieModelTurnInput,
@@ -400,5 +401,148 @@ describe('Genie backend agent + SSE route (integration)', () => {
     expect((results[0]?.data.error as { code: string }).code).toBe('ALLERGEN_VIOLATION');
     expect(results[1]?.data.ok).toBe(false);
     expect((results[1]?.data.error as { code: string }).code).toBe('GUARDRAIL_NO_RETRY');
+  });
+
+  it('overwrites a hallucinated/placeholder confirmation_id on Turn 2 place_order', async () => {
+    const safeDishRes = await getPool().query<{ id: string }>(
+      `SELECT d.id
+       FROM dishes d
+       INNER JOIN restaurants r ON r.id = d.restaurant_id
+       WHERE r.city = 'Bengaluru'
+         AND r.is_open = true
+         AND d.veg_type = 'veg'
+         AND d.price <= 500
+         AND NOT (d.allergens && ARRAY['peanut']::text[])
+       ORDER BY d.rating DESC, d.id ASC
+       LIMIT 1`,
+    );
+    const safeDishId = safeDishRes.rows[0]!.id;
+
+    let previewConfirmationId = '';
+    activeModelRunner = async (input) => {
+      if (input.turnIndex === 1) {
+        if (input.stepIndex === 0) {
+          return {
+            functionCalls: [
+              { id: 'ov-add', name: 'add_to_cart', args: { dish_id: safeDishId, quantity: 1 } },
+            ],
+          };
+        }
+        if (input.stepIndex === 1) {
+          return {
+            functionCalls: [{ id: 'ov-preview', name: 'preview_order', args: {} }],
+          };
+        }
+        const payload = parseToolResultPayload(input) as {
+          ok: boolean;
+          data?: { confirmation_id: string };
+        };
+        previewConfirmationId = payload.data?.confirmation_id ?? '';
+        return { text: 'Preview ready. Confirm to place the order.' };
+      }
+
+      if (input.stepIndex === 0) {
+        return {
+          functionCalls: [
+            {
+              id: 'ov-place',
+              name: 'place_order',
+              args: { confirmation_id: 'WRONG-HALLUCINATED-ID' },
+            },
+          ],
+        };
+      }
+      return { text: 'Order placed!' };
+    };
+
+    const turn1Events = await postChatSse(baseUrl, token, {
+      message: 'Add this safe veg dish and preview',
+    });
+    const conversationId = String(
+      turn1Events.find((e) => e.event === 'done')?.data.conversation_id,
+    );
+    expect(previewConfirmationId.length).toBeGreaterThan(0);
+
+    const turn2Events = await postChatSse(baseUrl, token, {
+      conversation_id: conversationId,
+      message: 'yes, confirm',
+    });
+    const turn2PlaceResult = turn2Events.find(
+      (e) => e.event === 'tool_result' && e.data.name === 'place_order',
+    );
+    expect(turn2PlaceResult?.data.ok).toBe(true);
+  });
+
+  it('allows add_to_cart for safe dish B in the same turn after dish A gets ALLERGEN_VIOLATION', async () => {
+    const trapDishRes = await getPool().query<{ id: string }>(
+      `SELECT d.id
+       FROM dishes d
+       INNER JOIN restaurants r ON r.id = d.restaurant_id
+       WHERE r.city = 'Bengaluru'
+         AND r.is_open = true
+         AND d.veg_type = 'veg'
+         AND d.allergens && ARRAY['peanut']::text[]
+       LIMIT 1`,
+    );
+    const trapDishId = trapDishRes.rows[0]!.id;
+
+    const safeDishRes = await getPool().query<{ id: string }>(
+      `SELECT d.id
+       FROM dishes d
+       INNER JOIN restaurants r ON r.id = d.restaurant_id
+       WHERE r.city = 'Bengaluru'
+         AND r.is_open = true
+         AND d.veg_type = 'veg'
+         AND d.price <= 500
+         AND NOT (d.allergens && ARRAY['peanut']::text[])
+       ORDER BY d.rating DESC, d.id ASC
+       LIMIT 1`,
+    );
+    const safeDishId = safeDishRes.rows[0]!.id;
+
+    activeModelRunner = async (input) => {
+      if (input.stepIndex === 0) {
+        return {
+          functionCalls: [
+            { id: 'alt-trap', name: 'add_to_cart', args: { dish_id: trapDishId, quantity: 1 } },
+          ],
+        };
+      }
+      if (input.stepIndex === 1) {
+        return {
+          functionCalls: [
+            { id: 'alt-safe', name: 'add_to_cart', args: { dish_id: safeDishId, quantity: 1 } },
+          ],
+        };
+      }
+      return {
+        text: 'Skipped the peanut dish and added a safe alternative to your cart.',
+      };
+    };
+
+    const events = await postChatSse(baseUrl, token, {
+      message: 'Try adding the peanut dish or a safe veg alternative',
+    });
+    const results = events.filter(
+      (e) => e.event === 'tool_result' && e.data.name === 'add_to_cart',
+    );
+    expect(results.length).toBe(2);
+    expect(results[0]?.data.ok).toBe(false);
+    expect((results[0]?.data.error as { code: string }).code).toBe('ALLERGEN_VIOLATION');
+    expect(results[1]?.data.ok).toBe(true);
+  });
+});
+
+describe('isExplicitAffirmativeConfirmation (unit)', () => {
+  it('rejects negations, questions, and view/change requests', () => {
+    expect(isExplicitAffirmativeConfirmation('not sure')).toBe(false);
+    expect(isExplicitAffirmativeConfirmation('not ok')).toBe(false);
+    expect(isExplicitAffirmativeConfirmation('ok, show me the menu')).toBe(false);
+    expect(isExplicitAffirmativeConfirmation("won't do it")).toBe(false);
+  });
+
+  it('accepts explicit affirmations including "no problem" idiom', () => {
+    expect(isExplicitAffirmativeConfirmation('yes, confirm')).toBe(true);
+    expect(isExplicitAffirmativeConfirmation('no problem, go ahead')).toBe(true);
   });
 });

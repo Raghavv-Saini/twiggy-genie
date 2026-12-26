@@ -52,6 +52,13 @@ export function createGenieRouter(options?: CreateGenieRouterOptions): Router {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
 
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    });
+
     try {
       await runGenieTurn({
         user,
@@ -60,11 +67,17 @@ export function createGenieRouter(options?: CreateGenieRouterOptions): Router {
         conversationId: parsed.data.conversation_id,
         mcpBaseUrl,
         modelRunner: options?.modelRunner,
+        abortSignal: controller.signal,
         onEvent: (event) => {
-          writeSseEvent(res, event);
+          if (!res.writableEnded && !controller.signal.aborted) {
+            writeSseEvent(res, event);
+          }
         },
       });
     } catch (error) {
+      if (controller.signal.aborted || res.writableEnded) {
+        return;
+      }
       if (error instanceof AppError) {
         writeSseEvent(res, {
           event: 'error',
@@ -75,18 +88,20 @@ export function createGenieRouter(options?: CreateGenieRouterOptions): Router {
           },
         });
       } else {
-        const message =
-          error instanceof Error ? error.message : 'An unexpected internal error occurred.';
+        console.error('[genie/chat] Unhandled error:', error);
         writeSseEvent(res, {
           event: 'error',
           data: {
             code: 'INTERNAL_ERROR',
-            message,
+            message:
+              'Genie encountered a temporary error while processing your request. Please try again.',
           },
         });
       }
     } finally {
-      res.end();
+      if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 
