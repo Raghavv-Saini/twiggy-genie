@@ -7,12 +7,12 @@ Twiggy Genie is a single-service TypeScript application combining a food-orderin
 - **Deployment target:** Render Free Web Service configured via [`render.yaml`](render.yaml) (Node runtime, `plan: free`, `region: singapore`, health check at `/health`).
 - **Build command:** `npm ci --include=dev && npm run build && npm --prefix web ci --include=dev && npm run build:web`
 - **Start command:** `node dist/scripts/migrate.js && node dist/scripts/seed.js && npm start`
-- **Live URL:** `<RENDER_APP_URL>` *(replace with the deployed Render URL after provisioning `DATABASE_URL`, `GEMINI_API_KEY`, and `APP_BASE_URL` in Render).*
+- **Live URL:** https://twiggy-genie-vwuf.onrender.com
 - **Cold-start note:** Render free-tier services sleep after ~15 minutes of inactivity (~30-50s first wake-up). All sessions, carts, `confirmation_id` records, and timestamp-derived order states persist in Neon Postgres across cold starts.
 - **Smoke test against live URL:**
 
 ```bash
-APP_BASE_URL=<RENDER_APP_URL> npm run smoke:live
+APP_BASE_URL=https://twiggy-genie-vwuf.onrender.com npm run smoke:live
 ```
 
 ## Local Setup (Clean Clone)
@@ -190,7 +190,7 @@ All 40 intents from `intents.json` were executed end to end through Genie wired 
 This repository was built with honest, transparent AI-assisted engineering:
 
 - **Orchestrator:** Antigravity orchestrator coordinating planning, integration, and verification.
-- **Ticket implementation:** Gemini Helium (Low/Medium) sub-agents for scoped feature and fix tickets.
-- **Independent adversarial audit:** Claude Sonnet 5.5 (High) for adversarial review uncovering the hardening items addressed in commits `06c16df`, `528e84b`, and `b49e0f6`.
-- **Skills used:** Addy Osmani agent skills under `.agents/skills/` (including `ao-documentation-and-adrs` for documentation structure, ADR traceability, and factual verification).
+- **Ticket implementation & review fixes:** Gemini Helium (Low/Medium/High) sub-agents for scoped feature tickets (`T1`–`T14`) and post-audit remediation (`R1`–`R12`).
+- **Independent adversarial audits:** Claude Sonnet 5.5 (High) for the initial adversarial audit (`06c16df`, `528e84b`, `b49e0f6`), OpenCode multi-axis review (`flash-review1.md` + initial R1/R2/R11 edits), and Gemini Neon (High) for the final pre-submission review (`ac3cd7e`, `8e57a72`).
+- **Skills used:** Addy Osmani agent skills under `.agents/skills/` (`ao-interview-me`, `ao-spec-driven-development`, `ao-doubt-driven-development`, `ao-planning-and-task-breakdown`, `ao-code-review-and-quality`, `ao-security-and-hardening`, `ao-shipping-and-launch`, and `ao-documentation-and-adrs`).
 - **Verification discipline:** All evaluation metrics in this README are copied directly from the committed raw artifacts (`evals/results/baseline.json` and `evals/results/latest.json`). No results, scores, or fixes were fabricated or altered.
