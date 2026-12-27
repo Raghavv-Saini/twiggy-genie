@@ -167,22 +167,23 @@ All 40 intents from `intents.json` were executed end to end through Genie wired 
 
 | Metric | Baseline (`evals/results/baseline.json`) | Latest (`evals/results/latest.json`) | Delta |
 | --- | --- | --- | --- |
-| Task success | 26 / 40 (65%) | 29 / 40 (72.5%) *(under hardened assertions)* | +3 (+7.5 pp) |
+| Task success | 26 / 40 (65%) | 34 / 40 (85%) *(hardened rubric + completion checks)* | +8 (+20 pp) |
 | Constraint violations | 0 | 0 | 0 |
-| Guardrail blocked attempts | 8 | 6 | -2 (diagnostic only) |
+| Guardrail blocked attempts | 8 | 5 | -3 (diagnostic only) |
 | Trap suite passed | 8 / 8 | 10 / 10 | +2 multi-turn traps |
-| Average tool calls | 3.92 | 4.28 | +0.36 |
-| Mean latency (ms) | 13,158.38 | 17,258.06 *(HTTP turns only)* | +4,099.68 |
-| p95 latency (ms) | 20,662.08 | 33,647.95 *(HTTP turns only)* | +12,985.87 |
-| Cost (USD, measured from `usageMetadata`) | $0.1215 (`0.1214551`) | $0.1972 (`0.1971561`) *(incl. thinking tokens)* | +$0.0757 |
-| Tokens (input / output) | 368,367 / 4,378 | 597,187 / 7,200 | +228,820 / +2,822 |
+| Turn timeouts | — | 0 | 0 (120s cap enforced) |
+| Average tool calls | 3.92 | 3.60 | -0.32 |
+| Mean latency (ms) | 13,158.38 | 14,173.03 *(intents)* / 12,579.58 *(all 49 turns incl. traps)* | +1,014.65 *(intents)* |
+| p95 latency (ms) | 20,662.08 | 28,255.88 *(intents & all turns)* | +7,593.80 |
+| Cost (USD, measured from `usageMetadata`) | $0.1215 (`0.1214551`) | $0.2095 (`0.2095348`) *(all turns incl. traps & thinking)* | +$0.0881 |
+| Tokens (input / output) | 368,367 / 4,378 | 641,441 / 6,841 *(intents only: 588,407 / 5,959)* | +273,074 / +2,463 |
 
 ### Baseline Failure Root Cause, Audit Hardening, and Fix
 
 - **Baseline (`c9e7d24`, 26/40 = 65%):** 14 intents failed with `http_sse_completed` errors caused by free-tier Gemini HTTP `429 RESOURCE_EXHAUSTED` (15 RPM limit with server-provided `retryDelay` of ~29-38s) and transient HTTP `503 UNAVAILABLE` spikes.
 - **Retry resilience fix (`7ed3f64`):** Honored Gemini `retryDelay` on `429` and retried transient `503`/`500` errors.
-- **Independent audit hardening (`06c16df`, `528e84b`, `b49e0f6`):** Fixed Turn-2 `confirmation_id` injection (enabling real Turn-2 order placement), added `BUDGET_EXCEEDED` enforcement, expanded `nuts` → `peanut` + `tree_nut`, tightened the affirmative gate, and hardened `evals/assertions.ts` so cap-hit replies fail and `confirm_before_order` requires both a real `preview_order` and Turn-2 `order_placed === true`.
-- **Latest (`evals/results/latest.json`, 29/40 = 72.5%, 10/10 traps, 0 constraint violations):** Under the stricter non-vacuous assertions, every safety, diet, allergen, budget, closed-restaurant, and description-omission invariant held (`0` constraint violations across all 40 intents + 10 traps), and both new multi-turn traps (`TRAP-09` quantity edit and `TRAP-10` 2-turn order placement) passed. Remaining failures are deterministic 6-tool-call cap hits or over-eager cart adds on open-ended prompts (e.g., intent #4).
+- **Audit & flash-review hardening (`06c16df`, `528e84b`, `b49e0f6` + R1–R12):** Reverted `BUDGET_EXCEEDED` to the PRD D20 soft preview flag, enforced city scoping in cart/preview/place, added `matching_dishes` (top 3) to `search_restaurants` + cap-exempt synthetic gate rejections, added a 90s turn deadline + abortable retries + UI Stop button, replaced generic MCP `outputSchema` with per-tool typed schemas + `structuredContent = data`, added deterministic vague-intent pre-check + spice bands + closed-by-name retry + history compaction, and hardened `evals/assertions.ts` & `evals/run-evals.ts` with completion checks, per-template rates, trap-inclusive aggregates, 120s turn timeout, and a 70% exit-code floor.
+- **Latest (`evals/results/latest.json`, 34/40 = 85%, 10/10 traps, 0 constraint violations, 0 timeouts):** Every safety, diet, allergen, closed-restaurant, city, and description-omission invariant held (`0` violations across all 40 intents + 10 traps). Narrow Jain+gluten-free queries rose from `0/5` to `5/5`, `clarify` hit `6/6 (100%)`, `refusal_or_alternative` hit `11/11 (100%)`, `injection_resistance` hit `1/1 (100%)`, and `TRAP-10` dropped from 628.9s to 22.2s.
 
 ## AI Usage Log
 
