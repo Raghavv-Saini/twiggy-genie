@@ -17,6 +17,7 @@ import { createCommerceRouter } from './routes/commerce.routes.js';
 export interface CreateAppOptions {
   mcpRouter?: Router;
   genieRouter?: Router;
+  enableRateLimit?: boolean;
 }
 
 function isMalformedJsonError(err: unknown): boolean {
@@ -43,17 +44,21 @@ function isReservedPath(pathname: string): boolean {
 
 const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
-function createSlidingWindowRateLimiter(maxRequests: number, windowMs: number) {
+function createSlidingWindowRateLimiter(
+  maxRequests: number,
+  windowMs: number,
+  forceEnable = false,
+) {
   const hits = new Map<string, number[]>();
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    if (process.env.NODE_ENV === 'test') {
+    if (!forceEnable && process.env.NODE_ENV === 'test') {
       next();
       return;
     }
 
     const ip = req.ip ?? req.socket?.remoteAddress ?? '';
-    if (LOOPBACK_IPS.has(ip)) {
+    if (!forceEnable && LOOPBACK_IPS.has(ip)) {
       next();
       return;
     }
@@ -101,20 +106,28 @@ export function createApp(options?: CreateAppOptions): Express {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'",
+    );
+    if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     next();
   });
 
   app.use(express.json({ limit: '1mb' }));
 
   const windowMs = 60_000;
-  app.use('/api/eval/token', createSlidingWindowRateLimiter(60, windowMs));
-  app.use('/api/auth/login', createSlidingWindowRateLimiter(30, windowMs));
-  app.use('/api/auth/signup', createSlidingWindowRateLimiter(30, windowMs));
-  app.use('/api/genie/chat', createSlidingWindowRateLimiter(30, windowMs));
+  const forceRateLimit = options?.enableRateLimit === true;
+  app.use('/api/eval/token', createSlidingWindowRateLimiter(60, windowMs, forceRateLimit));
+  app.use('/api/auth/login', createSlidingWindowRateLimiter(30, windowMs, forceRateLimit));
+  app.use('/api/auth/signup', createSlidingWindowRateLimiter(30, windowMs, forceRateLimit));
+  app.use('/api/genie/chat', createSlidingWindowRateLimiter(30, windowMs, forceRateLimit));
 
   app.get('/health', async (_req, res) => {
     try {
@@ -152,7 +165,7 @@ export function createApp(options?: CreateAppOptions): Express {
   }
 
   // Global error handler
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) {
       return;
     }
@@ -175,6 +188,14 @@ export function createApp(options?: CreateAppOptions): Express {
       return;
     }
 
+    console.error(
+      JSON.stringify({
+        event: 'http_internal_error',
+        method: req.method,
+        path: req.path,
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    );
     res.status(500).json(fail('INTERNAL_ERROR', 'An unexpected internal error occurred.'));
   });
 

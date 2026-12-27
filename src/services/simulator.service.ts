@@ -10,9 +10,19 @@ import {
 
 export const DEFAULT_ORDER_STAGE_OFFSETS: OrderStageOffsets = [15, 45, 90, 150];
 
+const ORDER_STATUS_RANK: Record<OrderStatus, number> = {
+  PLACED: 0,
+  ACCEPTED: 1,
+  PREPARING: 2,
+  OUT_FOR_DELIVERY: 3,
+  DELIVERED: 4,
+  CANCELLED: 5,
+};
+
 /**
  * Pure timestamp-derived order status progression (cold-start safe).
  * Offsets correspond to [ACCEPTED, PREPARING, OUT_FOR_DELIVERY, DELIVERED] seconds after placed_at.
+ * Progress is monotonic: status never regresses if offsets shrink.
  * CANCELLED is terminal and never advances. DELIVERED stays DELIVERED.
  */
 export function deriveOrderStatus(
@@ -33,19 +43,20 @@ export function deriveOrderStatus(
       : new Date(order.placed_at).getTime();
   const elapsedSeconds = (now.getTime() - placedAtMs) / 1000;
 
+  let derived: OrderStatus;
   if (elapsedSeconds >= offsets[3]) {
-    return 'DELIVERED';
+    derived = 'DELIVERED';
+  } else if (elapsedSeconds >= offsets[2]) {
+    derived = 'OUT_FOR_DELIVERY';
+  } else if (elapsedSeconds >= offsets[1]) {
+    derived = 'PREPARING';
+  } else if (elapsedSeconds >= offsets[0]) {
+    derived = 'ACCEPTED';
+  } else {
+    derived = 'PLACED';
   }
-  if (elapsedSeconds >= offsets[2]) {
-    return 'OUT_FOR_DELIVERY';
-  }
-  if (elapsedSeconds >= offsets[1]) {
-    return 'PREPARING';
-  }
-  if (elapsedSeconds >= offsets[0]) {
-    return 'ACCEPTED';
-  }
-  return 'PLACED';
+
+  return ORDER_STATUS_RANK[derived] >= ORDER_STATUS_RANK[order.status] ? derived : order.status;
 }
 
 /**
@@ -126,7 +137,23 @@ export async function deriveAndPersistOrderStatus(
   const result = await clientOrPool.query<OrderRow>(
     `UPDATE orders
      SET status = $1, updated_at = now()
-     WHERE id = $2 AND status <> 'CANCELLED'
+     WHERE id = $2
+       AND status NOT IN ('CANCELLED', 'DELIVERED')
+       AND CASE status
+             WHEN 'PLACED' THEN 0
+             WHEN 'ACCEPTED' THEN 1
+             WHEN 'PREPARING' THEN 2
+             WHEN 'OUT_FOR_DELIVERY' THEN 3
+             ELSE 4
+           END
+         < CASE $1::text
+             WHEN 'PLACED' THEN 0
+             WHEN 'ACCEPTED' THEN 1
+             WHEN 'PREPARING' THEN 2
+             WHEN 'OUT_FOR_DELIVERY' THEN 3
+             WHEN 'DELIVERED' THEN 4
+             ELSE 5
+           END
      RETURNING *`,
     [derived, orderRow.id],
   );

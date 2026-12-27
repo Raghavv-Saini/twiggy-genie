@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { getPool } from '../db/pool.js';
 import { AppError } from '../contracts/errors.js';
 import {
+  MAX_CART_ITEM_QUANTITY,
   addToCartInputSchema,
   removeFromCartInputSchema,
   updateCartItemInputSchema,
@@ -12,6 +13,7 @@ import type {
   CartData,
   CartItemView,
   CartView,
+  City,
   NullableCartData,
   UserRow,
   VegType,
@@ -51,7 +53,7 @@ async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promi
     await client.query('COMMIT');
     return result;
   } catch (error) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => undefined);
     throw error;
   } finally {
     client.release();
@@ -166,6 +168,13 @@ interface DishWithRestaurantDbRow {
   restaurant_id: string;
   is_open: boolean;
   open_hours: string;
+  city: City;
+}
+
+function notFoundDish(dishId: string): AppError {
+  return new AppError('NOT_FOUND', `Dish ${dishId} was not found.`, {
+    dish_id: dishId,
+  });
 }
 
 export async function addToCart(
@@ -185,7 +194,8 @@ export async function addToCart(
           d.price,
           r.id AS restaurant_id,
           r.is_open,
-          r.open_hours
+          r.open_hours,
+          r.city
         FROM dishes d
         INNER JOIN restaurants r ON r.id = d.restaurant_id
         WHERE d.id = $1
@@ -195,9 +205,11 @@ export async function addToCart(
 
     const dishRow = dishRes.rows[0];
     if (dishRow === undefined) {
-      throw new AppError('NOT_FOUND', `Dish ${input.dish_id} was not found.`, {
-        dish_id: input.dish_id,
-      });
+      throw notFoundDish(input.dish_id);
+    }
+    if (dishRow.city !== user.city) {
+      // Restaurants outside the user's city are out of scope and reported as not found.
+      throw notFoundDish(input.dish_id);
     }
 
     assertDishAllowed({
@@ -273,7 +285,7 @@ export async function addToCart(
       }
     }
 
-    await client.query(
+    const upsertRes = await client.query(
       `
         INSERT INTO cart_items (cart_id, dish_id, quantity, unit_price)
         VALUES ($1, $2, $3, $4)
@@ -281,9 +293,22 @@ export async function addToCart(
         DO UPDATE SET
           quantity = cart_items.quantity + EXCLUDED.quantity,
           unit_price = EXCLUDED.unit_price
+        WHERE cart_items.quantity::bigint + EXCLUDED.quantity::bigint <= $5
+        RETURNING quantity
       `,
-      [cartId, dishRow.dish_id, input.quantity, Number(dishRow.price)],
+      [cartId, dishRow.dish_id, input.quantity, Number(dishRow.price), MAX_CART_ITEM_QUANTITY],
     );
+    if (upsertRes.rowCount === 0) {
+      throw new AppError(
+        'INVALID_ARGUMENTS',
+        `Quantity for dish ${input.dish_id} cannot exceed ${MAX_CART_ITEM_QUANTITY} per line.`,
+        {
+          field: 'quantity',
+          reason: 'quantity_limit_exceeded',
+          max_quantity: MAX_CART_ITEM_QUANTITY,
+        },
+      );
+    }
 
     const cart = await loadCartView(client, user);
     return { cart: cart! };
@@ -297,13 +322,21 @@ export async function updateCartItem(
   const input = parseInput(updateCartItemInputSchema, rawInput);
 
   return withTransaction(async (client) => {
-    const cartRes = await client.query<{ id: string; restaurant_id: string }>(
-      `SELECT id, restaurant_id FROM carts WHERE user_id = $1 FOR UPDATE`,
+    const cartRes = await client.query<{ id: string; restaurant_id: string; city: City }>(
+      `SELECT c.id, c.restaurant_id, r.city
+       FROM carts c
+       INNER JOIN restaurants r ON r.id = c.restaurant_id
+       WHERE c.user_id = $1
+       FOR UPDATE OF c`,
       [user.id],
     );
     const cartRow = cartRes.rows[0];
-    if (cartRow === undefined) {
-      throw new AppError('CART_EMPTY', 'Your cart is empty.', {});
+    if (cartRow === undefined || cartRow.city !== user.city) {
+      throw new AppError(
+        'NOT_FOUND',
+        `Dish ${input.dish_id} is not in your cart.`,
+        { dish_id: input.dish_id },
+      );
     }
 
     const itemRes = await client.query<DishWithRestaurantDbRow>(
@@ -316,7 +349,8 @@ export async function updateCartItem(
           d.price,
           r.id AS restaurant_id,
           r.is_open,
-          r.open_hours
+          r.open_hours,
+          r.city
         FROM cart_items ci
         INNER JOIN dishes d ON d.id = ci.dish_id
         INNER JOIN restaurants r ON r.id = d.restaurant_id
@@ -326,7 +360,7 @@ export async function updateCartItem(
     );
 
     const dishRow = itemRes.rows[0];
-    if (dishRow === undefined) {
+    if (dishRow === undefined || dishRow.city !== user.city) {
       throw new AppError(
         'NOT_FOUND',
         `Dish ${input.dish_id} is not in your cart.`,
@@ -376,12 +410,16 @@ export async function removeFromCart(
   const input = parseInput(removeFromCartInputSchema, rawInput);
 
   return withTransaction(async (client) => {
-    const cartRes = await client.query<{ id: string }>(
-      `SELECT id FROM carts WHERE user_id = $1 FOR UPDATE`,
+    const cartRes = await client.query<{ id: string; city: City }>(
+      `SELECT c.id, r.city
+       FROM carts c
+       INNER JOIN restaurants r ON r.id = c.restaurant_id
+       WHERE c.user_id = $1
+       FOR UPDATE OF c`,
       [user.id],
     );
     const cartRow = cartRes.rows[0];
-    if (cartRow === undefined) {
+    if (cartRow === undefined || cartRow.city !== user.city) {
       throw new AppError(
         'NOT_FOUND',
         `Dish ${input.dish_id} is not in your cart.`,

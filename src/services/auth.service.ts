@@ -29,7 +29,8 @@ const TOKEN_BYTES = 32;
 const DUMMY_PASSWORD_HASH = `${'0'.repeat(SCRYPT_SALT_BYTES * 2)}:${'0'.repeat(SCRYPT_KEYLEN * 2)}`;
 
 const USER_SELECT_COLUMNS =
-  'id, email, password_hash, address, city, lat, lng, diet, allergens, default_budget, created_at';
+  'id, email, address, city, lat, lng, diet, allergens, default_budget, created_at';
+const LOGIN_USER_SELECT_COLUMNS = `${USER_SELECT_COLUMNS}, password_hash`;
 
 function scryptAsync(password: string, salt: Buffer, keylen: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -211,7 +212,7 @@ export async function login(input: unknown): Promise<AuthResponse> {
   const pool = getPool();
 
   const userResult = await pool.query<UserRow>(
-    `SELECT ${USER_SELECT_COLUMNS}
+    `SELECT ${LOGIN_USER_SELECT_COLUMNS}
      FROM users
      WHERE email = $1`,
     [email],
@@ -308,7 +309,7 @@ export async function authenticateBearerToken(rawToken: string): Promise<UserRow
   const tokenHash = hashToken(rawToken);
   const pool = getPool();
   const result = await pool.query<UserRow>(
-    `SELECT u.id, u.email, u.password_hash, u.address, u.city, u.lat, u.lng,
+    `SELECT u.id, u.email, NULL::text AS password_hash, u.address, u.city, u.lat, u.lng,
             u.diet, u.allergens, u.default_budget, u.created_at
      FROM user_tokens t
      INNER JOIN users u ON u.id = t.user_id

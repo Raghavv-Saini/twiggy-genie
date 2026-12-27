@@ -223,9 +223,17 @@ export interface RestaurantInfo {
   long_eta_flag: boolean;
 }
 
+export interface MatchingDishSummary {
+  dish_id: string;
+  name: string;
+  price: number;
+  rating: number;
+}
+
 export interface RestaurantSummary extends RestaurantInfo {
   price_band: number;
   matching_dish_count: number;
+  matching_dishes: MatchingDishSummary[];
 }
 
 export interface DishBlockedReason {

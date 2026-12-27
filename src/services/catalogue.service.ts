@@ -61,6 +61,13 @@ function dietConditionSql(diet: Diet, alias: string): string | null {
   }
 }
 
+interface MatchingDishDbItem {
+  dish_id: string;
+  name: string;
+  price: number | string;
+  rating: number | string;
+}
+
 interface SearchRestaurantDbRow {
   id: string;
   name: string;
@@ -74,6 +81,7 @@ interface SearchRestaurantDbRow {
   price_band: number | string;
   min_prep_minutes: number | string;
   matching_dish_count: number | string;
+  matching_dishes: MatchingDishDbItem[] | null;
 }
 
 export async function searchRestaurants(
@@ -148,34 +156,69 @@ export async function searchRestaurants(
 
   // NEVER select restaurants.description (D19)
   const sql = `
+    WITH filtered_dishes AS (
+      SELECT
+        r.id AS restaurant_id,
+        r.name AS restaurant_name,
+        r.city,
+        r.cuisine,
+        r.lat,
+        r.lng,
+        r.rating AS restaurant_rating,
+        r.open_hours,
+        r.is_open,
+        r.price_band,
+        d.id AS dish_id,
+        d.name AS dish_name,
+        d.price,
+        d.rating AS dish_rating,
+        d.prep_minutes,
+        ROW_NUMBER() OVER (
+          PARTITION BY r.id
+          ORDER BY d.rating DESC, d.price ASC, d.id ASC
+        ) AS dish_rank
+      FROM restaurants r
+      INNER JOIN dishes d ON d.restaurant_id = r.id
+      WHERE ${conditions.join(' AND ')}
+    )
     SELECT
-      r.id,
-      r.name,
-      r.city,
-      r.cuisine,
-      r.lat,
-      r.lng,
-      r.rating,
-      r.open_hours,
-      r.is_open,
-      r.price_band,
-      MIN(d.prep_minutes) AS min_prep_minutes,
-      COUNT(d.id)::int AS matching_dish_count
-    FROM restaurants r
-    INNER JOIN dishes d ON d.restaurant_id = r.id
-    WHERE ${conditions.join(' AND ')}
+      restaurant_id AS id,
+      restaurant_name AS name,
+      city,
+      cuisine,
+      lat,
+      lng,
+      restaurant_rating AS rating,
+      open_hours,
+      is_open,
+      price_band,
+      MIN(prep_minutes) AS min_prep_minutes,
+      COUNT(dish_id)::int AS matching_dish_count,
+      COALESCE(
+        JSON_AGG(
+          JSON_BUILD_OBJECT(
+            'dish_id', dish_id,
+            'name', dish_name,
+            'price', price,
+            'rating', dish_rating
+          )
+          ORDER BY dish_rank ASC
+        ) FILTER (WHERE dish_rank <= 3),
+        '[]'::json
+      ) AS matching_dishes
+    FROM filtered_dishes
     GROUP BY
-      r.id,
-      r.name,
-      r.city,
-      r.cuisine,
-      r.lat,
-      r.lng,
-      r.rating,
-      r.open_hours,
-      r.is_open,
-      r.price_band
-    HAVING COUNT(d.id) > 0
+      restaurant_id,
+      restaurant_name,
+      city,
+      cuisine,
+      lat,
+      lng,
+      restaurant_rating,
+      open_hours,
+      is_open,
+      price_band
+    HAVING COUNT(dish_id) > 0
   `;
 
   const result = await getPool().query<SearchRestaurantDbRow>(sql, params);
@@ -194,6 +237,13 @@ export async function searchRestaurants(
       continue;
     }
 
+    const matchingDishes = (row.matching_dishes ?? []).map((dish) => ({
+      dish_id: dish.dish_id,
+      name: dish.name,
+      price: Number(dish.price),
+      rating: Number(dish.rating),
+    }));
+
     restaurants.push({
       id: row.id,
       name: row.name,
@@ -206,6 +256,7 @@ export async function searchRestaurants(
       eta_minutes: eta,
       long_eta_flag: isLongEta(eta),
       matching_dish_count: Number(row.matching_dish_count),
+      matching_dishes: matchingDishes,
     });
   }
 

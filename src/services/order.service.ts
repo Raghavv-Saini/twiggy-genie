@@ -17,6 +17,7 @@ import {
   type OrderItemView,
   type OrderPreviewData,
   type OrderRow,
+  type OrderStatus,
   type OrderSummary,
   type PlaceOrderData,
   type RestaurantRow,
@@ -46,10 +47,32 @@ interface LoadedCartItem {
   unit_price: number;
 }
 
+type LoadedRestaurant = Omit<RestaurantRow, 'description'>;
+
 interface LoadedCart {
   cart_id: string;
-  restaurant: RestaurantRow;
+  restaurant: LoadedRestaurant;
   items: LoadedCartItem[];
+}
+
+const CONFIRMATION_SWEEP_LIMIT = 500;
+// Keep recently expired confirmations around so expired IDs still report CONFIRMATION_EXPIRED.
+const CONFIRMATION_SWEEP_GRACE_SECONDS = 24 * 60 * 60;
+
+async function sweepExpiredConfirmations(pool: Pool): Promise<void> {
+  await pool
+    .query(
+      `DELETE FROM order_confirmations
+       WHERE id IN (
+         SELECT id
+         FROM order_confirmations
+         WHERE used_at IS NULL
+           AND expires_at < now() - ($1::integer * interval '1 second')
+         LIMIT $2
+       )`,
+      [CONFIRMATION_SWEEP_GRACE_SECONDS, CONFIRMATION_SWEEP_LIMIT],
+    )
+    .catch(() => undefined);
 }
 
 interface JoinedCartItemRow {
@@ -124,8 +147,10 @@ async function loadUserCart(
     return null;
   }
 
-  const restaurantResult = await db.query<RestaurantRow & { rating: string | number }>(
-    `SELECT id, name, city, cuisine, description, lat, lng, rating, open_hours, is_open, price_band
+  const restaurantResult = await db.query<
+    Omit<LoadedRestaurant, 'rating'> & { rating: string | number }
+  >(
+    `SELECT id, name, city, cuisine, lat, lng, rating, open_hours, is_open, price_band
      FROM restaurants
      WHERE id = $1`,
     [cartRow.restaurant_id],
@@ -136,7 +161,7 @@ async function loadUserCart(
     return null;
   }
 
-  const restaurant: RestaurantRow = {
+  const restaurant: LoadedRestaurant = {
     ...rawRestaurant,
     lat: Number(rawRestaurant.lat),
     lng: Number(rawRestaurant.lng),
@@ -238,6 +263,13 @@ export async function previewOrder(user: UserRow): Promise<OrderPreviewData> {
   if (loaded === null) {
     throw new AppError('CART_EMPTY', 'Your cart is empty. Add items before previewing an order.');
   }
+  if (loaded.restaurant.city !== user.city) {
+    throw new AppError(
+      'NOT_FOUND',
+      'Your cart contains items that are not available in your city.',
+      { restaurant_id: loaded.restaurant.id },
+    );
+  }
 
   for (const item of loaded.items) {
     assertDishAllowed({
@@ -250,6 +282,8 @@ export async function previewOrder(user: UserRow): Promise<OrderPreviewData> {
   const { items, totalPrice, etaMinutes, snapshotHash } = buildCartMetrics(user, loaded);
   const confirmationId = randomUUID();
   const expiresAt = new Date(Date.now() + getEnv().confirmationTtlSeconds * 1000);
+
+  await sweepExpiredConfirmations(pool);
 
   await pool.query(
     `INSERT INTO order_confirmations (id, user_id, cart_snapshot_hash, total_price, expires_at)
@@ -359,6 +393,13 @@ export async function placeOrder(
         'Your cart is empty. Add items and call preview_order before placing an order.',
       );
     }
+    if (loaded.restaurant.city !== freshUser.city) {
+      throw new AppError(
+        'NOT_FOUND',
+        'Your cart contains items that are not available in your city.',
+        { restaurant_id: loaded.restaurant.id },
+      );
+    }
 
     const { items, totalPrice, etaMinutes, snapshotHash } = buildCartMetrics(freshUser, loaded);
     if (snapshotHash !== confirmation.cart_snapshot_hash) {
@@ -385,22 +426,6 @@ export async function placeOrder(
         {
           total_price: totalPrice,
           threshold: HIGH_VALUE_THRESHOLD_INR,
-        },
-      );
-    }
-
-    // Budget backstop MUST NOT burn confirmation_id (transaction rolls back).
-    if (
-      freshUser.default_budget !== null &&
-      totalPrice > freshUser.default_budget &&
-      input.budget_override_confirmed !== true
-    ) {
-      throw new AppError(
-        'BUDGET_EXCEEDED',
-        `Order total ₹${totalPrice} exceeds your profile budget of ₹${freshUser.default_budget}. Pass budget_override_confirmed: true to proceed.`,
-        {
-          total_price: totalPrice,
-          default_budget: freshUser.default_budget,
         },
       );
     }
@@ -458,7 +483,7 @@ export async function placeOrder(
           : new Date(createdOrder.placed_at).toISOString(),
     };
   } catch (error) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => undefined);
     throw error;
   } finally {
     client.release();
@@ -511,6 +536,43 @@ async function fetchOrderItemsMap(
 
 export async function listOrders(user: UserRow): Promise<ListOrdersData> {
   const pool = getPool();
+  const offsets = getEnv().orderStageOffsetsSeconds;
+
+  // Bulk guarded status advance (monotonic, terminal statuses untouched).
+  await pool.query(
+    `UPDATE orders o
+     SET status = d.derived_status, updated_at = now()
+     FROM (
+       SELECT id,
+              CASE
+                WHEN EXTRACT(EPOCH FROM (now() - placed_at)) >= $5::double precision THEN 'DELIVERED'
+                WHEN EXTRACT(EPOCH FROM (now() - placed_at)) >= $4::double precision THEN 'OUT_FOR_DELIVERY'
+                WHEN EXTRACT(EPOCH FROM (now() - placed_at)) >= $3::double precision THEN 'PREPARING'
+                WHEN EXTRACT(EPOCH FROM (now() - placed_at)) >= $2::double precision THEN 'ACCEPTED'
+                ELSE 'PLACED'
+              END AS derived_status
+       FROM orders
+       WHERE user_id = $1 AND status NOT IN ('CANCELLED', 'DELIVERED')
+     ) d
+     WHERE o.id = d.id
+       AND CASE o.status
+             WHEN 'PLACED' THEN 0
+             WHEN 'ACCEPTED' THEN 1
+             WHEN 'PREPARING' THEN 2
+             WHEN 'OUT_FOR_DELIVERY' THEN 3
+             ELSE 4
+           END
+         < CASE d.derived_status
+             WHEN 'PLACED' THEN 0
+             WHEN 'ACCEPTED' THEN 1
+             WHEN 'PREPARING' THEN 2
+             WHEN 'OUT_FOR_DELIVERY' THEN 3
+             WHEN 'DELIVERED' THEN 4
+             ELSE 5
+           END`,
+    [user.id, offsets[0], offsets[1], offsets[2], offsets[3]],
+  );
+
   const ordersResult = await pool.query<OrderWithRestaurantRow>(
     `SELECT o.*, r.name AS restaurant_name
      FROM orders o
@@ -524,22 +586,16 @@ export async function listOrders(user: UserRow): Promise<ListOrdersData> {
     return { orders: [] };
   }
 
-  const updatedOrders: Array<{ order: OrderRow; restaurantName: string }> = [];
-  for (const row of ordersResult.rows) {
-    const updated = await deriveAndPersistOrderStatus(row, pool);
-    updatedOrders.push({ order: updated, restaurantName: row.restaurant_name });
-  }
-
   const itemsMap = await fetchOrderItemsMap(
     pool,
-    updatedOrders.map((entry) => entry.order.id),
+    ordersResult.rows.map((order) => order.id),
   );
 
-  const orders: OrderSummary[] = updatedOrders.map(({ order, restaurantName }) => ({
+  const orders: OrderSummary[] = ordersResult.rows.map((order) => ({
     order_id: order.id,
     status: order.status,
     restaurant_id: order.restaurant_id,
-    restaurant_name: restaurantName,
+    restaurant_name: order.restaurant_name,
     items: itemsMap.get(order.id) ?? [],
     total_price: Number(order.total_price),
     eta_minutes: Number(order.eta_minutes),
@@ -607,6 +663,8 @@ export async function cancelOrder(
 ): Promise<CancelOrderData> {
   const input = parseOrThrow(cancelOrderInputSchema, rawInput);
   const client = await getPool().connect();
+  let cancelled: { id: string; status: 'CANCELLED'; cancelled_at: Date } | undefined;
+  let blockedStatus: OrderStatus | undefined;
 
   try {
     await client.query('BEGIN');
@@ -628,51 +686,64 @@ export async function cancelOrder(
 
     const current = await deriveAndPersistOrderStatus(row, client);
     if (current.status !== 'PLACED' && current.status !== 'ACCEPTED') {
-      throw new AppError(
-        'ORDER_NOT_CANCELLABLE',
-        `Order ${current.id} cannot be cancelled in status ${current.status}.`,
-        {
-          order_id: current.id,
-          status: current.status,
-        },
+      // Persist the derived lifecycle status before refusing cancellation.
+      await client.query('COMMIT');
+      blockedStatus = current.status;
+    } else {
+      const updateResult = await client.query<{
+        id: string;
+        status: 'CANCELLED';
+        cancelled_at: Date;
+      }>(
+        `UPDATE orders
+         SET status = 'CANCELLED', cancelled_at = now(), updated_at = now()
+         WHERE id = $1 AND user_id = $2 AND status IN ('PLACED', 'ACCEPTED')
+         RETURNING id, status, cancelled_at`,
+        [current.id, user.id],
       );
+
+      const cancelledRow = updateResult.rows[0];
+      if (cancelledRow === undefined) {
+        throw new AppError(
+          'ORDER_NOT_CANCELLABLE',
+          `Order ${current.id} cannot be cancelled.`,
+          { order_id: current.id },
+        );
+      }
+
+      await client.query('COMMIT');
+      cancelled = cancelledRow;
     }
-
-    const updateResult = await client.query<{
-      id: string;
-      status: 'CANCELLED';
-      cancelled_at: Date;
-    }>(
-      `UPDATE orders
-       SET status = 'CANCELLED', cancelled_at = now(), updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND status IN ('PLACED', 'ACCEPTED')
-       RETURNING id, status, cancelled_at`,
-      [current.id, user.id],
-    );
-
-    const cancelled = updateResult.rows[0];
-    if (cancelled === undefined) {
-      throw new AppError(
-        'ORDER_NOT_CANCELLABLE',
-        `Order ${current.id} cannot be cancelled.`,
-        { order_id: current.id },
-      );
-    }
-
-    await client.query('COMMIT');
-
-    return {
-      order_id: cancelled.id,
-      status: 'CANCELLED',
-      cancelled_at:
-        cancelled.cancelled_at instanceof Date
-          ? cancelled.cancelled_at.toISOString()
-          : new Date(cancelled.cancelled_at).toISOString(),
-    };
   } catch (error) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => undefined);
     throw error;
   } finally {
     client.release();
   }
+
+  if (blockedStatus !== undefined) {
+    throw new AppError(
+      'ORDER_NOT_CANCELLABLE',
+      `Order ${input.order_id} cannot be cancelled in status ${blockedStatus}.`,
+      {
+        order_id: input.order_id,
+        status: blockedStatus,
+      },
+    );
+  }
+
+  if (cancelled === undefined) {
+    throw new AppError('ORDER_NOT_CANCELLABLE', `Order ${input.order_id} cannot be cancelled.`, {
+      order_id: input.order_id,
+    });
+  }
+
+  return {
+    order_id: cancelled.id,
+    status: 'CANCELLED',
+    cancelled_at:
+      cancelled.cancelled_at instanceof Date
+        ? cancelled.cancelled_at.toISOString()
+        : new Date(cancelled.cancelled_at).toISOString(),
+  };
 }

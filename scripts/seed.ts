@@ -30,6 +30,35 @@ const DEMO_USERS = [
 ] as const;
 
 async function main(): Promise<void> {
+  const force = process.argv.includes('--force');
+  const pool = getPool();
+
+  if (!force) {
+    const check = await pool.query<{
+      restaurants: string;
+      dishes: string;
+      demo_users: string;
+    }>(
+      `SELECT
+         (SELECT COUNT(*)::text FROM restaurants) AS restaurants,
+         (SELECT COUNT(*)::text FROM dishes) AS dishes,
+         (SELECT COUNT(*)::text FROM users WHERE email = ANY($1::text[])) AS demo_users`,
+      [DEMO_USERS.map((u) => u.email)],
+    );
+    const row = check.rows[0];
+    const restaurantsCount = Number(row?.restaurants ?? 0);
+    const dishesCount = Number(row?.dishes ?? 0);
+    const demoUsersCount = Number(row?.demo_users ?? 0);
+
+    if (restaurantsCount >= 120 && dishesCount >= 3000 && demoUsersCount >= 2) {
+      console.log(
+        `Seed already populated (restaurants=${restaurantsCount} dishes=${dishesCount} demo_users=${demoUsersCount}); skipping.`,
+      );
+      await closePool();
+      return;
+    }
+  }
+
   const dataDir = resolve(process.cwd(), 'data/twiggy_genie_v1');
   const restaurantsRaw = await readFile(resolve(dataDir, 'restaurants.json'), 'utf8');
   const dishesRaw = await readFile(resolve(dataDir, 'dishes.json'), 'utf8');
@@ -37,7 +66,6 @@ async function main(): Promise<void> {
   const restaurants = JSON.parse(restaurantsRaw) as RestaurantRow[];
   const dishes = JSON.parse(dishesRaw) as DishRow[];
 
-  const pool = getPool();
   const client = await pool.connect();
 
   try {

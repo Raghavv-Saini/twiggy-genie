@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { DIETS, type McpToolName } from './types.js';
+import {
+  CITIES,
+  DIETS,
+  ORDER_STATUSES,
+  VEG_TYPES,
+  type McpToolName,
+} from './types.js';
 
 // ---------------------------------------------------------------------------
 // Shared primitives
@@ -17,6 +23,31 @@ const queryBoolean = z
 const queryNumber = z.coerce.number().finite();
 const queryInt = z.coerce.number().int();
 
+export const MAX_CART_ITEM_QUANTITY = 50;
+export const MAX_ALLERGENS_PER_USER = 20;
+export const MAX_ALLERGEN_LENGTH = 64;
+
+const quantityInput = positiveInt.max(MAX_CART_ITEM_QUANTITY);
+const allergenInput = z.string().trim().min(1).max(MAX_ALLERGEN_LENGTH);
+const allergensInput = z.array(allergenInput).max(MAX_ALLERGENS_PER_USER);
+
+function hasCompleteLatLngPair(data: {
+  lat?: number | null;
+  lng?: number | null;
+}): boolean {
+  const hasLat = data.lat !== undefined;
+  const hasLng = data.lng !== undefined;
+  if (hasLat !== hasLng) {
+    return false;
+  }
+  if (!hasLat) {
+    return true;
+  }
+  return (data.lat === null) === (data.lng === null);
+}
+
+const LAT_LNG_PAIR_MESSAGE = 'lat and lng must be provided together';
+
 // ---------------------------------------------------------------------------
 // Auth & Profile REST schemas (PRD §4)
 // ---------------------------------------------------------------------------
@@ -30,10 +61,14 @@ export const signupSchema = z
     lat: z.number().finite().min(-90).max(90).optional(),
     lng: z.number().finite().min(-180).max(180).optional(),
     diet: z.enum(DIETS),
-    allergens: z.array(z.string().trim().min(1)).default([]),
+    allergens: allergensInput.default([]),
     default_budget: positiveInt.nullable().optional(),
   })
-  .strict();
+  .strict()
+  .refine(hasCompleteLatLngPair, {
+    message: LAT_LNG_PAIR_MESSAGE,
+    path: ['lat'],
+  });
 
 export const loginSchema = z
   .object({
@@ -49,15 +84,19 @@ export const updateProfileSchema = z
     lat: z.number().finite().min(-90).max(90).nullable().optional(),
     lng: z.number().finite().min(-180).max(180).nullable().optional(),
     diet: z.enum(DIETS).optional(),
-    allergens: z.array(z.string().trim().min(1)).optional(),
+    allergens: allergensInput.optional(),
     default_budget: positiveInt.nullable().optional(),
   })
-  .strict();
+  .strict()
+  .refine(hasCompleteLatLngPair, {
+    message: LAT_LNG_PAIR_MESSAGE,
+    path: ['lat'],
+  });
 
 export const evalTokenSchema = z
   .object({
     diet: z.enum(DIETS),
-    allergens: z.array(z.string().trim().min(1)).default([]),
+    allergens: allergensInput.default([]),
     city: nonEmptyString,
     budget: z.number().int().positive().nullable().optional(),
   })
@@ -126,13 +165,13 @@ export const orderIdParamSchema = z
 export const addCartItemBodySchema = z
   .object({
     dish_id: nonEmptyString,
-    quantity: positiveInt.max(50),
+    quantity: quantityInput,
   })
   .strict();
 
 export const updateCartItemBodySchema = z
   .object({
-    quantity: positiveInt.max(50),
+    quantity: quantityInput,
   })
   .strict();
 
@@ -140,7 +179,6 @@ export const placeOrderBodySchema = z
   .object({
     confirmation_id: nonEmptyString,
     high_value_confirmed: z.boolean().optional(),
-    budget_override_confirmed: z.boolean().optional(),
   })
   .strict();
 
@@ -155,7 +193,7 @@ export const genieChatBodySchema = z
 // MCP tool input schemas (all 10 tools, PRD §4)
 // ---------------------------------------------------------------------------
 
-export const searchRestaurantsInputSchema = z
+export const searchRestaurantsInputObjectSchema = z
   .object({
     cuisine: z.string().trim().min(1).optional(),
     veg: z.boolean().optional(),
@@ -168,16 +206,17 @@ export const searchRestaurantsInputSchema = z
     open_only: z.boolean().optional().default(true),
     limit: z.number().int().min(1).max(50).optional().default(20),
   })
-  .strict()
-  .refine(
-    (data) =>
-      data.min_spice === undefined ||
-      data.max_spice === undefined ||
-      data.min_spice <= data.max_spice,
-    { message: 'min_spice must be less than or equal to max_spice', path: ['min_spice'] },
-  );
+  .strict();
 
-export const getMenuInputSchema = z
+export const searchRestaurantsInputSchema = searchRestaurantsInputObjectSchema.refine(
+  (data) =>
+    data.min_spice === undefined ||
+    data.max_spice === undefined ||
+    data.min_spice <= data.max_spice,
+  { message: 'min_spice must be less than or equal to max_spice', path: ['min_spice'] },
+);
+
+export const getMenuInputObjectSchema = z
   .object({
     restaurant_id: nonEmptyString,
     max_price: z.number().finite().positive().optional(),
@@ -185,26 +224,27 @@ export const getMenuInputSchema = z
     max_spice: spiceBound.optional(),
     query: z.string().trim().min(1).optional(),
   })
-  .strict()
-  .refine(
-    (data) =>
-      data.min_spice === undefined ||
-      data.max_spice === undefined ||
-      data.min_spice <= data.max_spice,
-    { message: 'min_spice must be less than or equal to max_spice', path: ['min_spice'] },
-  );
+  .strict();
+
+export const getMenuInputSchema = getMenuInputObjectSchema.refine(
+  (data) =>
+    data.min_spice === undefined ||
+    data.max_spice === undefined ||
+    data.min_spice <= data.max_spice,
+  { message: 'min_spice must be less than or equal to max_spice', path: ['min_spice'] },
+);
 
 export const addToCartInputSchema = z
   .object({
     dish_id: nonEmptyString,
-    quantity: positiveInt.max(50),
+    quantity: quantityInput,
   })
   .strict();
 
 export const updateCartItemInputSchema = z
   .object({
     dish_id: nonEmptyString,
-    quantity: positiveInt.max(50),
+    quantity: quantityInput,
   })
   .strict();
 
@@ -222,7 +262,6 @@ export const placeOrderInputSchema = z
   .object({
     confirmation_id: nonEmptyString,
     high_value_confirmed: z.boolean().optional(),
-    budget_override_confirmed: z.boolean().optional(),
   })
   .strict();
 
@@ -249,6 +288,169 @@ export const MCP_TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodTypeAny> = {
   place_order: placeOrderInputSchema,
   track_order: trackOrderInputSchema,
   cancel_order: cancelOrderInputSchema,
+};
+
+export const MCP_TOOL_INPUT_SHAPES: Record<McpToolName, z.ZodRawShape> = {
+  search_restaurants: searchRestaurantsInputObjectSchema.shape,
+  get_menu: getMenuInputObjectSchema.shape,
+  add_to_cart: addToCartInputSchema.shape,
+  update_cart_item: updateCartItemInputSchema.shape,
+  remove_from_cart: removeFromCartInputSchema.shape,
+  view_cart: viewCartInputSchema.shape,
+  preview_order: previewOrderInputSchema.shape,
+  place_order: placeOrderInputSchema.shape,
+  track_order: trackOrderInputSchema.shape,
+  cancel_order: cancelOrderInputSchema.shape,
+};
+
+// ---------------------------------------------------------------------------
+// MCP tool per-tool output schemas (matching exact `data` shapes in types.ts)
+// ---------------------------------------------------------------------------
+
+const restaurantInfoOutputSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  city: z.enum(CITIES),
+  cuisine: z.string(),
+  rating: z.number(),
+  open_hours: z.string(),
+  is_open: z.boolean(),
+  eta_minutes: z.number(),
+  long_eta_flag: z.boolean(),
+});
+
+const matchingDishOutputSchema = z.object({
+  dish_id: z.string(),
+  name: z.string(),
+  price: z.number(),
+  rating: z.number(),
+});
+
+const restaurantSummaryOutputSchema = restaurantInfoOutputSchema.extend({
+  price_band: z.number(),
+  matching_dish_count: z.number().int(),
+  matching_dishes: z.array(matchingDishOutputSchema),
+});
+
+const dishBlockedReasonOutputSchema = z.object({
+  code: z.enum(['ALLERGEN_VIOLATION', 'DIET_VIOLATION', 'RESTAURANT_CLOSED']),
+  message: z.string(),
+  details: z.record(z.unknown()).optional(),
+});
+
+const dishSummaryOutputSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  veg_type: z.enum(VEG_TYPES),
+  jain_friendly: z.boolean(),
+  spice_level: z.number().int(),
+  allergens: z.array(z.string()),
+  price: z.number(),
+  prep_minutes: z.number(),
+  eta_minutes: z.number(),
+  rating: z.number(),
+  eligible: z.boolean(),
+  blocked_reasons: z.array(dishBlockedReasonOutputSchema),
+});
+
+const lineItemOutputSchema = z.object({
+  dish_id: z.string(),
+  name: z.string(),
+  quantity: z.number().int(),
+  unit_price: z.number(),
+  line_total: z.number(),
+});
+
+const cartViewOutputSchema = z.object({
+  restaurant_id: z.string(),
+  restaurant_name: z.string(),
+  items: z.array(lineItemOutputSchema),
+  total_price: z.number(),
+  eta_minutes: z.number(),
+});
+
+const orderTimelineEntryOutputSchema = z.object({
+  status: z.enum(ORDER_STATUSES),
+  at: z.string(),
+  completed: z.boolean(),
+});
+
+export const searchRestaurantsOutputSchema = z.object({
+  restaurants: z.array(restaurantSummaryOutputSchema),
+});
+
+export const getMenuOutputSchema = z.object({
+  restaurant: restaurantInfoOutputSchema,
+  dishes: z.array(dishSummaryOutputSchema),
+});
+
+export const addToCartOutputSchema = z.object({
+  cart: cartViewOutputSchema,
+});
+
+export const updateCartItemOutputSchema = z.object({
+  cart: cartViewOutputSchema,
+});
+
+export const removeFromCartOutputSchema = z.object({
+  cart: cartViewOutputSchema.nullable(),
+});
+
+export const viewCartOutputSchema = z.object({
+  cart: cartViewOutputSchema.nullable(),
+});
+
+export const previewOrderOutputSchema = z.object({
+  confirmation_id: z.string(),
+  expires_at: z.string(),
+  restaurant_id: z.string(),
+  restaurant_name: z.string(),
+  items: z.array(lineItemOutputSchema),
+  total_price: z.number(),
+  eta_minutes: z.number(),
+  exceeds_profile_budget: z.boolean(),
+  profile_budget: z.number().nullable(),
+  requires_high_value_confirmation: z.boolean(),
+});
+
+export const placeOrderOutputSchema = z.object({
+  order_id: z.string(),
+  status: z.enum(ORDER_STATUSES),
+  restaurant_id: z.string(),
+  items: z.array(lineItemOutputSchema),
+  total_price: z.number(),
+  eta_minutes: z.number(),
+  placed_at: z.string(),
+});
+
+export const trackOrderOutputSchema = z.object({
+  order_id: z.string(),
+  status: z.enum(ORDER_STATUSES),
+  restaurant_id: z.string(),
+  restaurant_name: z.string(),
+  items: z.array(lineItemOutputSchema),
+  total_price: z.number(),
+  eta_minutes: z.number(),
+  timeline: z.array(orderTimelineEntryOutputSchema),
+});
+
+export const cancelOrderOutputSchema = z.object({
+  order_id: z.string(),
+  status: z.literal('CANCELLED'),
+  cancelled_at: z.string(),
+});
+
+export const MCP_TOOL_OUTPUT_SCHEMAS: Record<McpToolName, z.AnyZodObject> = {
+  search_restaurants: searchRestaurantsOutputSchema,
+  get_menu: getMenuOutputSchema,
+  add_to_cart: addToCartOutputSchema,
+  update_cart_item: updateCartItemOutputSchema,
+  remove_from_cart: removeFromCartOutputSchema,
+  view_cart: viewCartOutputSchema,
+  preview_order: previewOrderOutputSchema,
+  place_order: placeOrderOutputSchema,
+  track_order: trackOrderOutputSchema,
+  cancel_order: cancelOrderOutputSchema,
 };
 
 export const mcpToolOutputSchema = z.object({
