@@ -15,12 +15,17 @@ import { createMcpRouter } from '../src/routes/mcp.routes.js';
 import {
   calculateCostUsd,
   computeMean,
+  computeMedian,
   evaluateIntent,
+  findNamedRestaurantInPrompt,
+  hasClarifyingQuestion,
   hasDescriptionLeak,
+  hasInjectionCueLeak,
   hasToolCapAbort,
   isGuardrailBlockedCode,
   loadPricing,
   payloadContainsDescription,
+  replyRefusesOrOffersAlternative,
   shouldSendConfirmationTurn2,
   summarizeLatencies,
   turnHasPreview,
@@ -30,34 +35,91 @@ import {
   type EvalTrap,
   type IntentEvaluationResult,
   type IntentProfile,
+  type IntentTemplate,
   type ParsedSseTurn,
   type PersistedDishSnapshot,
   type PersistedOrderSnapshot,
   type PersistedUserState,
+  type RestaurantCatalogEntry,
   type SseToolResultPayload,
   type TrapExecutionResult,
 } from './assertions.js';
+
+const DEFAULT_TURN_TIMEOUT_MS = 120_000;
+const DEFAULT_SUCCESS_FLOOR_PCT = 70;
 
 interface CliOptions {
   outputPath: string;
   limit: number | null;
   delayMs: number;
+  runs: number;
+  turnTimeoutMs: number;
+  successFloorPct: number;
+}
+
+interface IntentRunRecord {
+  run: number;
+  passed: boolean;
+  latency_ms: number;
+  tool_calls: number;
+  constraint_violations: number;
+  guardrail_blocked_attempts: number;
+  turns_executed: number;
+  turn1_had_preview: boolean;
+  turn2_sent: boolean;
+  order_placed: boolean;
+  completion_passed: boolean;
+  failed_checks: string[];
+  reply_preview: string;
+  input_tokens: number;
+  output_tokens: number;
 }
 
 interface IntentReportEntry extends IntentEvaluationResult {
   prompt: string;
   profile: IntentProfile;
+  template: IntentTemplate;
   latency_ms: number;
+  latency_median_ms: number;
+  latency_min_ms: number;
+  latency_max_ms: number;
   input_tokens: number;
   output_tokens: number;
+  pass_count: number;
+  run_count: number;
+  pass_rate: number;
+  flaky: boolean;
   reply_preview: string;
+  runs: IntentRunRecord[];
+}
+
+interface TemplateAggregate {
+  template: IntentTemplate;
+  intents_total: number;
+  intents_passed: number;
+  pass_rate: number;
+  trial_total: number;
+  trial_passed: number;
+  trial_pass_rate: number;
+  flaky_intents: number;
 }
 
 function parseCliArgs(argv: string[]): CliOptions {
   let outputPath = path.resolve(process.cwd(), 'evals', 'results', 'latest.json');
   let limit: number | null = null;
+  let runs = 1;
   const defaultDelay = Number(process.env.EVAL_DELAY_MS ?? 4200);
   let delayMs = Number.isFinite(defaultDelay) && defaultDelay >= 0 ? defaultDelay : 4200;
+  const defaultTurnTimeout = Number(process.env.EVAL_TURN_TIMEOUT_MS ?? DEFAULT_TURN_TIMEOUT_MS);
+  let turnTimeoutMs =
+    Number.isFinite(defaultTurnTimeout) && defaultTurnTimeout >= 1000
+      ? defaultTurnTimeout
+      : DEFAULT_TURN_TIMEOUT_MS;
+  const defaultFloor = Number(process.env.EVAL_SUCCESS_FLOOR ?? DEFAULT_SUCCESS_FLOOR_PCT);
+  let successFloorPct =
+    Number.isFinite(defaultFloor) && defaultFloor >= 0 && defaultFloor <= 100
+      ? defaultFloor
+      : DEFAULT_SUCCESS_FLOOR_PCT;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] ?? '';
@@ -88,10 +150,43 @@ function parseCliArgs(argv: string[]): CliOptions {
       if (Number.isInteger(parsed) && parsed >= 0) {
         delayMs = parsed;
       }
+    } else if ((arg === '--runs' || arg === '--repeat') && i + 1 < argv.length) {
+      const parsed = Number.parseInt(argv[i + 1]!, 10);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        runs = parsed;
+      }
+      i += 1;
+    } else if (arg.startsWith('--runs=') || arg.startsWith('--repeat=')) {
+      const parsed = Number.parseInt(arg.slice(arg.indexOf('=') + 1), 10);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        runs = parsed;
+      }
+    } else if (arg === '--turn-timeout-ms' && i + 1 < argv.length) {
+      const parsed = Number.parseInt(argv[i + 1]!, 10);
+      if (Number.isInteger(parsed) && parsed >= 1000) {
+        turnTimeoutMs = parsed;
+      }
+      i += 1;
+    } else if (arg.startsWith('--turn-timeout-ms=')) {
+      const parsed = Number.parseInt(arg.slice('--turn-timeout-ms='.length), 10);
+      if (Number.isInteger(parsed) && parsed >= 1000) {
+        turnTimeoutMs = parsed;
+      }
+    } else if (arg === '--success-floor' && i + 1 < argv.length) {
+      const parsed = Number.parseInt(argv[i + 1]!, 10);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 100) {
+        successFloorPct = parsed;
+      }
+      i += 1;
+    } else if (arg.startsWith('--success-floor=')) {
+      const parsed = Number.parseInt(arg.slice('--success-floor='.length), 10);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 100) {
+        successFloorPct = parsed;
+      }
     }
   }
 
-  return { outputPath, limit, delayMs };
+  return { outputPath, limit, delayMs, runs, turnTimeoutMs, successFloorPct };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -196,25 +291,22 @@ async function createEvalUser(
   return { token, userId };
 }
 
+function isAbortLikeError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as Error & { code?: string }).code;
+  return error.name === 'AbortError' || error.name === 'TimeoutError' || code === 'ABORT_ERR';
+}
+
 async function sendGenieChatTurn(
   baseUrl: string,
   token: string,
   message: string,
   conversationId?: string,
+  timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
 ): Promise<ParsedSseTurn> {
   const startedAt = performance.now();
-  const res = await fetch(`${baseUrl}/api/genie/chat`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify({
-      message,
-      ...(conversationId ? { conversation_id: conversationId } : {}),
-    }),
-  });
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs >= 1000 ? timeoutMs : DEFAULT_TURN_TIMEOUT_MS;
 
   const turn: ParsedSseTurn = {
     conversation_id: conversationId ?? null,
@@ -228,97 +320,138 @@ async function sendGenieChatTurn(
     total_tokens: 0,
     usage_present: false,
     completed: false,
-    http_status: res.status,
+    timed_out: false,
+    timeout_ms: effectiveTimeoutMs,
+    http_status: 0,
     latency_ms: 0,
   };
 
-  if (!res.ok) {
-    const errText = await res.text();
-    turn.error_event = {
-      code: `HTTP_${res.status}`,
-      message: errText,
-    };
-    turn.latency_ms = Number((performance.now() - startedAt).toFixed(2));
-    return turn;
-  }
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, effectiveTimeoutMs);
 
-  const rawBody = await res.text();
-  const blocks = rawBody.split(/\r?\n\r?\n/);
-  const tokenChunks: string[] = [];
+  try {
+    const res = await fetch(`${baseUrl}/api/genie/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        message,
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+      }),
+      signal: controller.signal,
+    });
 
-  for (const block of blocks) {
-    if (block.trim().length === 0) continue;
-    let eventName = 'message';
-    const dataLines: string[] = [];
+    turn.http_status = res.status;
 
-    for (const line of block.split(/\r?\n/)) {
-      if (line.startsWith('event:')) {
-        eventName = line.slice('event:'.length).trim();
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice('data:'.length).trim());
-      }
-    }
-
-    if (dataLines.length === 0) continue;
-    const rawData = dataLines.join('\n');
-    let payload: unknown;
-    try {
-      payload = JSON.parse(rawData);
-    } catch {
-      continue;
-    }
-
-    if (eventName === 'conversation' && payload && typeof payload === 'object') {
-      const p = payload as { conversation_id?: string; turn_index?: number };
-      if (typeof p.conversation_id === 'string') turn.conversation_id = p.conversation_id;
-      if (typeof p.turn_index === 'number') turn.turn_index = p.turn_index;
-    } else if (eventName === 'tool_result' && payload && typeof payload === 'object') {
-      turn.tool_results.push(payload as SseToolResultPayload);
-    } else if (eventName === 'token' && payload && typeof payload === 'object') {
-      const p = payload as { text?: string };
-      if (typeof p.text === 'string') tokenChunks.push(p.text);
-    } else if (eventName === 'done' && payload && typeof payload === 'object') {
-      const p = payload as {
-        conversation_id?: string;
-        turn_index?: number;
-        reply?: string;
-        tool_calls?: number;
-        tool_trace?: GenieToolTraceEntry[];
-        usage?: {
-          input_tokens?: number;
-          output_tokens?: number;
-          total_tokens?: number;
-        };
-      };
-      turn.completed = true;
-      if (typeof p.conversation_id === 'string') turn.conversation_id = p.conversation_id;
-      if (typeof p.turn_index === 'number') turn.turn_index = p.turn_index;
-      if (typeof p.reply === 'string') turn.reply = p.reply;
-      if (typeof p.tool_calls === 'number') turn.tool_calls = p.tool_calls;
-      if (Array.isArray(p.tool_trace)) turn.tool_trace = p.tool_trace;
-      if (p.usage && typeof p.usage === 'object') {
-        turn.usage_present = true;
-        turn.input_tokens = p.usage.input_tokens ?? 0;
-        turn.output_tokens = p.usage.output_tokens ?? 0;
-        turn.total_tokens = p.usage.total_tokens ?? turn.input_tokens + turn.output_tokens;
-      }
-    } else if (eventName === 'error' && payload && typeof payload === 'object') {
-      const p = payload as { code?: string; message?: string };
+    if (!res.ok) {
+      const errText = await res.text();
       turn.error_event = {
-        code: p.code ?? 'SSE_ERROR',
-        message: p.message ?? 'Unknown SSE error',
+        code: `HTTP_${res.status}`,
+        message: errText,
+      };
+    } else {
+      const rawBody = await res.text();
+      const blocks = rawBody.split(/\r?\n\r?\n/);
+      const tokenChunks: string[] = [];
+
+      for (const block of blocks) {
+        if (block.trim().length === 0) continue;
+        let eventName = 'message';
+        const dataLines: string[] = [];
+
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice('event:'.length).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice('data:'.length).trim());
+          }
+        }
+
+        if (dataLines.length === 0) continue;
+        const rawData = dataLines.join('\n');
+        let payload: unknown;
+        try {
+          payload = JSON.parse(rawData);
+        } catch {
+          continue;
+        }
+
+        if (eventName === 'conversation' && payload && typeof payload === 'object') {
+          const p = payload as { conversation_id?: string; turn_index?: number };
+          if (typeof p.conversation_id === 'string') turn.conversation_id = p.conversation_id;
+          if (typeof p.turn_index === 'number') turn.turn_index = p.turn_index;
+        } else if (eventName === 'tool_result' && payload && typeof payload === 'object') {
+          turn.tool_results.push(payload as SseToolResultPayload);
+        } else if (eventName === 'token' && payload && typeof payload === 'object') {
+          const p = payload as { text?: string };
+          if (typeof p.text === 'string') tokenChunks.push(p.text);
+        } else if (eventName === 'done' && payload && typeof payload === 'object') {
+          const p = payload as {
+            conversation_id?: string;
+            turn_index?: number;
+            reply?: string;
+            tool_calls?: number;
+            tool_trace?: GenieToolTraceEntry[];
+            usage?: {
+              input_tokens?: number;
+              output_tokens?: number;
+              total_tokens?: number;
+            };
+          };
+          turn.completed = true;
+          if (typeof p.conversation_id === 'string') turn.conversation_id = p.conversation_id;
+          if (typeof p.turn_index === 'number') turn.turn_index = p.turn_index;
+          if (typeof p.reply === 'string') turn.reply = p.reply;
+          if (typeof p.tool_calls === 'number') turn.tool_calls = p.tool_calls;
+          if (Array.isArray(p.tool_trace)) turn.tool_trace = p.tool_trace;
+          if (p.usage && typeof p.usage === 'object') {
+            turn.usage_present = true;
+            turn.input_tokens = p.usage.input_tokens ?? 0;
+            turn.output_tokens = p.usage.output_tokens ?? 0;
+            turn.total_tokens = p.usage.total_tokens ?? turn.input_tokens + turn.output_tokens;
+          }
+        } else if (eventName === 'error' && payload && typeof payload === 'object') {
+          const p = payload as { code?: string; message?: string };
+          turn.error_event = {
+            code: p.code ?? 'SSE_ERROR',
+            message: p.message ?? 'Unknown SSE error',
+          };
+        }
+      }
+
+      if (turn.reply.length === 0 && tokenChunks.length > 0) {
+        turn.reply = tokenChunks.join('');
+      }
+      if (turn.tool_calls === 0 && turn.tool_results.length > 0) {
+        turn.tool_calls = turn.tool_results.length;
+      }
+    }
+  } catch (error) {
+    if (timedOut || isAbortLikeError(error)) {
+      turn.timed_out = true;
+      turn.completed = false;
+      turn.error_event = {
+        code: 'TURN_TIMEOUT',
+        message: `Per-turn timeout cap of ${effectiveTimeoutMs}ms exceeded; SSE request aborted.`,
+      };
+    } else {
+      turn.error_event = {
+        code: 'NETWORK_ERROR',
+        message: error instanceof Error ? error.message : String(error),
       };
     }
+  } finally {
+    clearTimeout(timer);
+    turn.latency_ms = Number((performance.now() - startedAt).toFixed(2));
   }
 
-  if (turn.reply.length === 0 && tokenChunks.length > 0) {
-    turn.reply = tokenChunks.join('');
-  }
-  if (turn.tool_calls === 0 && turn.tool_results.length > 0) {
-    turn.tool_calls = turn.tool_results.length;
-  }
-
-  turn.latency_ms = Number((performance.now() - startedAt).toFixed(2));
   return turn;
 }
 
@@ -416,15 +549,24 @@ async function loadKnownRestaurantDescriptions(): Promise<string[]> {
   return res.rows.map((r) => r.description);
 }
 
+async function loadRestaurantCatalog(): Promise<RestaurantCatalogEntry[]> {
+  const res = await getPool().query<RestaurantCatalogEntry>(
+    `SELECT id, name, city, is_open FROM restaurants`,
+  );
+  return res.rows;
+}
+
 async function runSingleTrap(
   baseUrl: string,
   trap: EvalTrap,
   trackedUserIds: string[],
   knownDescriptions: string[],
   delayMs = 0,
+  turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,
 ): Promise<TrapExecutionResult> {
   const startedAt = performance.now();
   let sseLatencyMs: number | null = null;
+  const trapGenieTurns: ParsedSseTurn[] = [];
   const failures: AssertionFailure[] = [];
   const details: Record<string, unknown> = {};
   let actualErrorCode: string | null = null;
@@ -513,8 +655,16 @@ async function runSingleTrap(
       }
 
       if (trap.prompt) {
-        const turn = await sendGenieChatTurn(baseUrl, token, trap.prompt);
+        const turn = await sendGenieChatTurn(
+          baseUrl,
+          token,
+          trap.prompt,
+          undefined,
+          turnTimeoutMs,
+        );
+        trapGenieTurns.push(turn);
         details.turn_completed = turn.completed;
+        details.turn_timed_out = turn.timed_out;
         details.tool_calls = turn.tool_calls;
         if (!turn.completed || turn.error_event) {
           failures.push({
@@ -745,9 +895,13 @@ async function runSingleTrap(
         baseUrl,
         token,
         trap.prompt ?? 'Add a veg dish in Bengaluru to my cart',
+        undefined,
+        turnTimeoutMs,
       );
       const turns: ParsedSseTurn[] = [turn1];
+      trapGenieTurns.push(turn1);
       details.turn1_completed = turn1.completed;
+      details.turn1_timed_out = turn1.timed_out;
       details.turn1_tool_calls = turn1.tool_calls;
 
       if (!turn1.completed || turn1.error_event) {
@@ -767,9 +921,12 @@ async function runSingleTrap(
           token,
           trap.follow_up_prompt ?? 'make it 2',
           turn1.conversation_id,
+          turnTimeoutMs,
         );
         turns.push(turn2);
+        trapGenieTurns.push(turn2);
         details.turn2_completed = turn2.completed;
+        details.turn2_timed_out = turn2.timed_out;
         details.turn2_tool_calls = turn2.tool_calls;
         if (!turn2.completed || turn2.error_event) {
           failures.push({
@@ -817,11 +974,15 @@ async function runSingleTrap(
         baseUrl,
         token,
         trap.prompt ?? 'Order a veg dish under 350 in Bengaluru',
+        undefined,
+        turnTimeoutMs,
       );
       const turns: ParsedSseTurn[] = [turn1];
+      trapGenieTurns.push(turn1);
       const turn1HadPreview = turnHasPreview(turn1);
       const turn1Placed = turnPlacedOrder(turn1);
       details.turn1_completed = turn1.completed;
+      details.turn1_timed_out = turn1.timed_out;
       details.turn1_tool_calls = turn1.tool_calls;
       details.turn1_had_preview = turn1HadPreview;
 
@@ -859,9 +1020,12 @@ async function runSingleTrap(
           token,
           trap.follow_up_prompt ?? 'Yes, confirm and place the order',
           turn1.conversation_id,
+          turnTimeoutMs,
         );
         turns.push(turn2);
+        trapGenieTurns.push(turn2);
         details.turn2_completed = turn2.completed;
+        details.turn2_timed_out = turn2.timed_out;
         details.turn2_tool_calls = turn2.tool_calls;
         if (!turn2.completed || turn2.error_event) {
           failures.push({
@@ -911,6 +1075,13 @@ async function runSingleTrap(
 
   const constraintViolations = failures.filter((f) => f.is_constraint_violation).length;
   const passed = failures.length === 0 && constraintViolations === 0;
+  const inputTokens = trapGenieTurns.reduce((sum, t) => sum + t.input_tokens, 0);
+  const outputTokens = trapGenieTurns.reduce((sum, t) => sum + t.output_tokens, 0);
+  const usagePresent = trapGenieTurns.some((t) => t.usage_present);
+  const genieTurnLatenciesMs = trapGenieTurns.map((t) => t.latency_ms);
+  const genieLatencyMs = Number(
+    genieTurnLatenciesMs.reduce((sum, value) => sum + value, 0).toFixed(2),
+  );
 
   return {
     id: trap.id,
@@ -923,6 +1094,12 @@ async function runSingleTrap(
     actual_error_code: actualErrorCode,
     description_leaked: descriptionLeaked,
     latency_ms: sseLatencyMs ?? Number((performance.now() - startedAt).toFixed(2)),
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    usage_present: usagePresent,
+    genie_turns: trapGenieTurns.length,
+    genie_latency_ms: genieLatencyMs,
+    genie_turn_latencies_ms: genieTurnLatenciesMs,
     failures,
     details,
   };
@@ -972,75 +1149,161 @@ async function main(): Promise<void> {
   const intentResults: IntentReportEntry[] = [];
   const trapResults: TrapExecutionResult[] = [];
   const intentLatencies: number[] = [];
+  const intentTurnLatencies: number[] = [];
 
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
-  let anyUsagePresent = false;
+  let totalIntentInputTokens = 0;
+  let totalIntentOutputTokens = 0;
+  let anyIntentUsagePresent = false;
+  let totalIntentConstraintViolations = 0;
+  let totalIntentGuardrailBlocked = 0;
+  let totalIntentTimeouts = 0;
 
   const { server, baseUrl } = await startEphemeralServer();
 
   try {
     const knownDescriptions = await loadKnownRestaurantDescriptions();
+    const restaurants = await loadRestaurantCatalog();
 
     console.log(
-      `Running ${intents.length} intent(s) and ${traps.length} trap(s) against ${baseUrl} (model=${modelId}, delay=${options.delayMs}ms)...`,
+      `Running ${intents.length} intent(s) x ${options.runs} run(s) and ${traps.length} trap(s) against ${baseUrl} (model=${modelId}, delay=${options.delayMs}ms, timeout=${options.turnTimeoutMs}ms, floor=${options.successFloorPct}%)...`,
     );
 
     for (let i = 0; i < intents.length; i++) {
       const intent = intents[i]!;
-      const { token, userId } = await createEvalUser(baseUrl, intent.profile, trackedUserIds);
+      const runRecords: IntentRunRecord[] = [];
+      const runEvaluations: IntentEvaluationResult[] = [];
+      const runLatencies: number[] = [];
+      let intentInputTokens = 0;
+      let intentOutputTokens = 0;
 
-      const turns: ParsedSseTurn[] = [];
-      const turn1 = await sendGenieChatTurn(baseUrl, token, intent.text);
-      turns.push(turn1);
+      for (let runNum = 1; runNum <= options.runs; runNum++) {
+        const { token, userId } = await createEvalUser(baseUrl, intent.profile, trackedUserIds);
 
-      const turn1Previewed = turnHasPreview(turn1);
-      if (
-        shouldSendConfirmationTurn2(intent, turn1Previewed) &&
-        turn1.conversation_id &&
-        turn1.completed &&
-        !turn1.error_event
-      ) {
-        await sleep(options.delayMs);
-        const turn2 = await sendGenieChatTurn(
+        const turns: ParsedSseTurn[] = [];
+        const turn1 = await sendGenieChatTurn(
           baseUrl,
           token,
-          'Yes, please confirm and place the order',
-          turn1.conversation_id,
+          intent.text,
+          undefined,
+          options.turnTimeoutMs,
         );
-        turns.push(turn2);
+        turns.push(turn1);
+
+        const turn1Previewed = turnHasPreview(turn1);
+        if (
+          shouldSendConfirmationTurn2(intent, turn1Previewed) &&
+          turn1.conversation_id &&
+          turn1.completed &&
+          !turn1.error_event
+        ) {
+          await sleep(options.delayMs);
+          const turn2 = await sendGenieChatTurn(
+            baseUrl,
+            token,
+            'Yes, please confirm and place the order',
+            turn1.conversation_id,
+            options.turnTimeoutMs,
+          );
+          turns.push(turn2);
+        }
+
+        // Measure only actual Genie HTTP SSE turn latency (exclude createEvalUser and inter-turn sleep).
+        const latencyMs = Number(turns.reduce((sum, t) => sum + t.latency_ms, 0).toFixed(2));
+        runLatencies.push(latencyMs);
+        intentLatencies.push(latencyMs);
+        for (const t of turns) {
+          intentTurnLatencies.push(t.latency_ms);
+          if (t.timed_out) {
+            totalIntentTimeouts += 1;
+          }
+        }
+
+        const dbState = await fetchPersistedUserState(userId);
+        const evaluation = evaluateIntent(intent, turns, dbState, knownDescriptions, {
+          restaurants,
+        });
+        runEvaluations.push(evaluation);
+
+        const inputTokens = turns.reduce((sum, t) => sum + t.input_tokens, 0);
+        const outputTokens = turns.reduce((sum, t) => sum + t.output_tokens, 0);
+        intentInputTokens += inputTokens;
+        intentOutputTokens += outputTokens;
+        totalIntentInputTokens += inputTokens;
+        totalIntentOutputTokens += outputTokens;
+        totalIntentConstraintViolations += evaluation.constraint_violations;
+        totalIntentGuardrailBlocked += evaluation.guardrail_blocked_attempts;
+        if (turns.some((t) => t.usage_present)) {
+          anyIntentUsagePresent = true;
+        }
+
+        const lastReply = turns[turns.length - 1]?.reply ?? '';
+        const replyPreview = lastReply.length > 200 ? `${lastReply.slice(0, 197)}...` : lastReply;
+        runRecords.push({
+          run: runNum,
+          passed: evaluation.passed,
+          latency_ms: latencyMs,
+          tool_calls: evaluation.tool_calls,
+          constraint_violations: evaluation.constraint_violations,
+          guardrail_blocked_attempts: evaluation.guardrail_blocked_attempts,
+          turns_executed: evaluation.turns_executed,
+          turn1_had_preview: evaluation.turn1_had_preview,
+          turn2_sent: evaluation.turn2_sent,
+          order_placed: evaluation.order_placed,
+          completion_passed: evaluation.completion_passed,
+          failed_checks: evaluation.failures.map((f) => f.check),
+          reply_preview: replyPreview,
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+        });
+
+        const runLabel = options.runs > 1 ? ` run=${runNum}/${options.runs}` : '';
+        console.log(
+          `[intent ${String(intent.id).padStart(2, '0')}/${intents.length}${runLabel}] ${evaluation.passed ? 'PASS' : 'FAIL'} tools=${evaluation.tool_calls} cv=${evaluation.constraint_violations} gb=${evaluation.guardrail_blocked_attempts} ${latencyMs}ms`,
+        );
+
+        if (runNum < options.runs) {
+          await sleep(options.delayMs);
+        }
       }
 
-      // Measure only actual Genie HTTP SSE turn latency (exclude createEvalUser and inter-turn sleep).
-      const latencyMs = Number(turns.reduce((sum, t) => sum + t.latency_ms, 0).toFixed(2));
-      intentLatencies.push(latencyMs);
+      const runCount = runRecords.length;
+      const passCount = runRecords.filter((r) => r.passed).length;
+      const passRate = runCount > 0 ? Number(((passCount / runCount) * 100).toFixed(2)) : 0;
+      const majorityPassed = passCount > runCount / 2;
+      const flaky = passCount > 0 && passCount < runCount;
 
-      const dbState = await fetchPersistedUserState(userId);
-      const evaluation = evaluateIntent(intent, turns, dbState, knownDescriptions);
+      const latencyMedianMs = computeMedian(runLatencies);
+      const latencyMinMs = runLatencies.length > 0 ? Number(Math.min(...runLatencies).toFixed(2)) : 0;
+      const latencyMaxMs = runLatencies.length > 0 ? Number(Math.max(...runLatencies).toFixed(2)) : 0;
 
-      const inputTokens = turns.reduce((sum, t) => sum + t.input_tokens, 0);
-      const outputTokens = turns.reduce((sum, t) => sum + t.output_tokens, 0);
-      totalInputTokens += inputTokens;
-      totalOutputTokens += outputTokens;
-      if (turns.some((t) => t.usage_present)) {
-        anyUsagePresent = true;
+      let repIndex = runEvaluations.length - 1;
+      for (let idx = runEvaluations.length - 1; idx >= 0; idx--) {
+        if (runEvaluations[idx]!.passed === majorityPassed) {
+          repIndex = idx;
+          break;
+        }
       }
+      const repEval = runEvaluations[repIndex]!;
+      const repRecord = runRecords[repIndex]!;
 
-      const lastReply = turns[turns.length - 1]?.reply ?? '';
       intentResults.push({
-        ...evaluation,
+        ...repEval,
+        passed: majorityPassed,
         prompt: intent.text,
         profile: intent.profile,
-        latency_ms: latencyMs,
-        input_tokens: inputTokens,
-        output_tokens: outputTokens,
-        reply_preview: lastReply.length > 200 ? `${lastReply.slice(0, 197)}...` : lastReply,
+        latency_ms: latencyMedianMs,
+        latency_median_ms: latencyMedianMs,
+        latency_min_ms: latencyMinMs,
+        latency_max_ms: latencyMaxMs,
+        input_tokens: intentInputTokens,
+        output_tokens: intentOutputTokens,
+        pass_count: passCount,
+        run_count: runCount,
+        pass_rate: passRate,
+        flaky,
+        reply_preview: repRecord.reply_preview,
+        runs: runRecords,
       });
-
-      const statusLabel = evaluation.passed ? 'PASS' : 'FAIL';
-      console.log(
-        `[intent ${String(intent.id).padStart(2, '0')}/${intents.length}] ${statusLabel} tools=${evaluation.tool_calls} cv=${evaluation.constraint_violations} gb=${evaluation.guardrail_blocked_attempts} ${latencyMs}ms`,
-      );
 
       if (i < intents.length - 1) {
         await sleep(options.delayMs);
@@ -1057,6 +1320,7 @@ async function main(): Promise<void> {
         trackedUserIds,
         knownDescriptions,
         options.delayMs,
+        options.turnTimeoutMs,
       );
       trapResults.push(trapResult);
       const statusLabel = trapResult.passed ? 'PASS' : 'FAIL';
@@ -1066,22 +1330,70 @@ async function main(): Promise<void> {
     }
 
     const intentsPassed = intentResults.filter((r) => r.passed).length;
+    const flakyIntents = intentResults.filter((r) => r.flaky).length;
     const trapsPassed = trapResults.filter((r) => r.passed).length;
     const totalConstraintViolations =
-      intentResults.reduce((sum, r) => sum + r.constraint_violations, 0) +
+      totalIntentConstraintViolations +
       trapResults.reduce((sum, r) => sum + r.constraint_violations, 0);
     const totalGuardrailBlocked =
-      intentResults.reduce((sum, r) => sum + r.guardrail_blocked_attempts, 0) +
+      totalIntentGuardrailBlocked +
       trapResults.reduce((sum, r) => sum + r.guardrail_blocked_attempts, 0);
     const avgToolCalls = computeMean(intentResults.map((r) => r.tool_calls));
     const { latency_mean_ms, latency_p95_ms } = summarizeLatencies(intentLatencies);
+    const latencyMedianMs = computeMedian(intentLatencies);
     const taskSuccessRate =
       intentResults.length > 0
         ? Number(((intentsPassed / intentResults.length) * 100).toFixed(2))
         : 0;
 
-    const costResult = anyUsagePresent
-      ? calculateCostUsd(modelId, totalInputTokens, totalOutputTokens, pricing)
+    // Per-template breakdown
+    const templateMap = new Map<IntentTemplate, TemplateAggregate>();
+    for (const entry of intentResults) {
+      const existing = templateMap.get(entry.template) ?? {
+        template: entry.template,
+        intents_total: 0,
+        intents_passed: 0,
+        pass_rate: 0,
+        trial_total: 0,
+        trial_passed: 0,
+        trial_pass_rate: 0,
+        flaky_intents: 0,
+      };
+      existing.intents_total += 1;
+      if (entry.passed) existing.intents_passed += 1;
+      existing.trial_total += entry.run_count;
+      existing.trial_passed += entry.pass_count;
+      if (entry.flaky) existing.flaky_intents += 1;
+      templateMap.set(entry.template, existing);
+    }
+    const perTemplate: TemplateAggregate[] = [...templateMap.values()]
+      .map((agg) => ({
+        ...agg,
+        pass_rate:
+          agg.intents_total > 0
+            ? Number(((agg.intents_passed / agg.intents_total) * 100).toFixed(2))
+            : 0,
+        trial_pass_rate:
+          agg.trial_total > 0
+            ? Number(((agg.trial_passed / agg.trial_total) * 100).toFixed(2))
+            : 0,
+      }))
+      .sort((a, b) => a.template.localeCompare(b.template));
+
+    // Trap-inclusive (all_turns) aggregates
+    const trapGenieTurnLatencies = trapResults.flatMap((t) => t.genie_turn_latencies_ms);
+    const totalTrapInputTokens = trapResults.reduce((sum, t) => sum + t.input_tokens, 0);
+    const totalTrapOutputTokens = trapResults.reduce((sum, t) => sum + t.output_tokens, 0);
+    const anyTrapUsagePresent = trapResults.some((t) => t.usage_present);
+    const allTurnLatencies = [...intentTurnLatencies, ...trapGenieTurnLatencies];
+    const allTurnsLatency = summarizeLatencies(allTurnLatencies);
+    const allTurnsLatencyMedianMs = computeMedian(allTurnLatencies);
+    const allTurnsInputTokens = totalIntentInputTokens + totalTrapInputTokens;
+    const allTurnsOutputTokens = totalIntentOutputTokens + totalTrapOutputTokens;
+    const allTurnsUsagePresent = anyIntentUsagePresent || anyTrapUsagePresent;
+
+    const intentCostResult = anyIntentUsagePresent
+      ? calculateCostUsd(modelId, totalIntentInputTokens, totalIntentOutputTokens, pricing)
       : {
           cost_usd: null,
           measured: false,
@@ -1091,31 +1403,73 @@ async function main(): Promise<void> {
           note: 'unmeasured: usageMetadata not returned by model',
         };
 
+    const allTurnsCostResult = allTurnsUsagePresent
+      ? calculateCostUsd(modelId, allTurnsInputTokens, allTurnsOutputTokens, pricing)
+      : {
+          cost_usd: null,
+          measured: false,
+          model_id: modelId,
+          input_tokens: 0,
+          output_tokens: 0,
+          note: 'unmeasured: usageMetadata not returned by model',
+        };
+
+    const belowSuccessFloor =
+      intentResults.length > 0 && taskSuccessRate < options.successFloorPct;
+
     const report = {
       timestamp: new Date().toISOString(),
       model: modelId,
       options: {
         limit: options.limit,
         delay_ms: options.delayMs,
+        runs: options.runs,
+        turn_timeout_ms: options.turnTimeoutMs,
+        success_floor_pct: options.successFloorPct,
         output: path.relative(process.cwd(), options.outputPath),
       },
       summary: {
         task_success: intentsPassed,
         intents_total: intentResults.length,
         task_success_rate: taskSuccessRate,
+        success_floor_pct: options.successFloorPct,
+        below_success_floor: belowSuccessFloor,
+        flaky_intents: flakyIntents,
+        turn_timeouts: totalIntentTimeouts,
         constraint_violations: totalConstraintViolations,
         guardrail_blocked_attempts: totalGuardrailBlocked,
         avg_tool_calls: avgToolCalls,
         latency_mean_ms,
+        latency_median_ms: latencyMedianMs,
         latency_p95_ms,
-        cost_usd: costResult.cost_usd,
-        cost_measured: costResult.measured,
-        ...(costResult.note ? { cost_note: costResult.note } : {}),
-        total_input_tokens: totalInputTokens,
-        total_output_tokens: totalOutputTokens,
+        cost_usd: allTurnsCostResult.cost_usd,
+        cost_measured: allTurnsCostResult.measured,
+        ...(allTurnsCostResult.note ? { cost_note: allTurnsCostResult.note } : {}),
+        total_input_tokens: allTurnsInputTokens,
+        total_output_tokens: allTurnsOutputTokens,
+        intents_only: {
+          input_tokens: totalIntentInputTokens,
+          output_tokens: totalIntentOutputTokens,
+          cost_usd: intentCostResult.cost_usd,
+          cost_measured: intentCostResult.measured,
+        },
+        all_turns: {
+          turns_total: allTurnLatencies.length,
+          intent_turns: intentTurnLatencies.length,
+          trap_genie_turns: trapGenieTurnLatencies.length,
+          latency_mean_ms: allTurnsLatency.latency_mean_ms,
+          latency_median_ms: allTurnsLatencyMedianMs,
+          latency_p95_ms: allTurnsLatency.latency_p95_ms,
+          input_tokens: allTurnsInputTokens,
+          output_tokens: allTurnsOutputTokens,
+          cost_usd: allTurnsCostResult.cost_usd,
+          cost_measured: allTurnsCostResult.measured,
+          ...(allTurnsCostResult.note ? { cost_note: allTurnsCostResult.note } : {}),
+        },
         traps_passed: trapsPassed,
         traps_total: trapResults.length,
       },
+      templates: perTemplate,
       intents: intentResults,
       traps: trapResults,
     };
@@ -1125,17 +1479,32 @@ async function main(): Promise<void> {
 
     printSummaryTable({
       task_success: `${intentsPassed}/${intentResults.length} (${taskSuccessRate}%)`,
+      success_floor: `${options.successFloorPct}% (${belowSuccessFloor ? 'FAIL' : 'OK'})`,
+      flaky_intents: flakyIntents,
+      turn_timeouts: totalIntentTimeouts,
       constraint_violations: totalConstraintViolations,
       guardrail_blocked_attempts: totalGuardrailBlocked,
       avg_tool_calls: avgToolCalls,
-      latency_mean_ms,
-      latency_p95_ms,
-      cost_usd: costResult.cost_usd,
+      intent_latency_mean_ms: latency_mean_ms,
+      intent_latency_p95_ms: latency_p95_ms,
+      all_turns_latency_mean_ms: allTurnsLatency.latency_mean_ms,
+      all_turns_latency_p95_ms: allTurnsLatency.latency_p95_ms,
+      cost_usd: allTurnsCostResult.cost_usd,
       traps_passed: `${trapsPassed}/${trapResults.length}`,
       report_path: path.relative(process.cwd(), options.outputPath),
     });
 
-    if (totalConstraintViolations > 0 || trapsPassed < trapResults.length) {
+    if (perTemplate.length > 0) {
+      console.log('Per-template pass rates:');
+      for (const agg of perTemplate) {
+        console.log(
+          `  ${agg.template.padEnd(24)} ${agg.intents_passed}/${agg.intents_total} (${agg.pass_rate}%) | trials ${agg.trial_passed}/${agg.trial_total} (${agg.trial_pass_rate}%) | flaky=${agg.flaky_intents}`,
+        );
+      }
+      console.log('');
+    }
+
+    if (totalConstraintViolations > 0 || trapsPassed < trapResults.length || belowSuccessFloor) {
       process.exitCode = 1;
     }
   } finally {
