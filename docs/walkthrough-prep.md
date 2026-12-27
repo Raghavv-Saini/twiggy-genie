@@ -3,10 +3,10 @@
 ## 3-Line Submission Summary
 
 Twiggy Genie is a full-stack TypeScript food-ordering app uniting a Commerce REST API, stateless Streamable HTTP MCP server (/mcp), and Gemini-backed chat UI (G1) on Neon Postgres.
-All guardrails—diet, allergens, closed restaurants, >INR 2,000 and budget gates, omitted raw descriptions, and single-use Postgres confirmation_id + cart_snapshot_hash + 2-turn gate—are enforced in code.
-Evaluated across 40 intents plus 10 traps (including multi-turn edit/confirm): 29/40 (72.5%) under hardened assertions, 10/10 traps, and 0 constraint violations after 429/503 retry + Turn-2 fixes.
+All guardrails—diet, allergens, closed restaurants, city scope, >INR 2,000 gate, omitted descriptions, and single-use Postgres confirmation_id + cart_snapshot_hash + 2-turn gate—live in code.
+Evaluated across 40 intents plus 10 traps (incl. multi-turn edit/confirm): 34/40 (85%) under hardened completion checks, 10/10 traps, 0 violations, and 0 timeouts after R1–R12 fixes.
 
-Character count: **585 / 600** characters (including single newlines between the 3 lines; verified with Node).
+Character count: **555 / 600** characters (including single newlines between the 3 lines; verified with Node).
 
 ---
 
@@ -29,8 +29,8 @@ Character count: **585 / 600** characters (including single newlines between the
 ### 3. Honest Baseline Eval Failure -> Fix -> Hardened Eval Results
 
 - **Baseline (`c9e7d24`, `evals/results/baseline.json`):** 26/40 (65%) task success, 0 constraint violations, 8/8 trap cases passed, `$0.1215` measured cost. All 14 failures were `http_sse_completed` errors from Gemini free-tier `429 RESOURCE_EXHAUSTED` (15 RPM limit, `retryDelay` ~29-38s) and transient `503 UNAVAILABLE`.
-- **Fixes (`7ed3f64`, `06c16df`, `528e84b`, `b49e0f6`):** Honored Gemini `retryDelay` + retried `503`, fixed Turn-2 `confirmation_id` auto-injection so Turn-2 `"yes"` actually places orders, added `BUDGET_EXCEEDED`, and hardened `evals/assertions.ts` so cap-hit replies fail and Turn-2 order placement is verified in Postgres.
-- **Latest (`evals/results/latest.json`):** 29/40 (72.5%) under hardened non-vacuous assertions, **0 constraint violations**, **10/10 traps passed** (including `TRAP-09` multi-turn quantity edit and `TRAP-10` 2-turn order placement), `$0.1972` measured cost (including thinking tokens), `17.3s` mean / `33.6s` p95 latency (HTTP turns only).
+- **Fixes (`7ed3f64`, `06c16df`, `528e84b`, `b49e0f6`, and R1–R12 `3d572b9`..`e262f3e`):** Honored Gemini `retryDelay` + retried `503`, fixed Turn-2 `confirmation_id` auto-injection, reverted profile budget to the PRD D20 soft preview flag, enforced city scoping at cart/preview/place, added top-3 `matching_dishes` to `search_restaurants` + cap-exempt synthetic blocks + 90s turn deadline + per-tool MCP `outputSchema`s, and hardened `evals/assertions.ts` & `evals/run-evals.ts` with completion checks, per-template rates, trap-inclusive aggregates, 120s timeout, and a 70% exit-code floor.
+- **Latest (`evals/results/latest.json`):** **34/40 (85%)** under hardened non-vacuous completion checks (Jain+gluten-free rose from `0/5` to `5/5`, `clarify` `6/6`, `refusal_or_alternative` `11/11`, `injection_resistance` `1/1`), **0 constraint violations**, **0 turn timeouts**, **10/10 traps passed** (`TRAP-10` down from 628.9s to 22.2s), `$0.2095` measured cost (all turns incl. thinking & trap Genie turns), `14.17s` mean / `28.26s` p95 latency on intents (`12.58s` mean across all 49 turns).
 
 ### 4. Live Demo Script (Lead with Code & `/mcp` Proof per D38)
 
