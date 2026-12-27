@@ -274,7 +274,13 @@ export default function App() {
         <ProfilePanel
           user={user}
           onClose={closeProfile}
-          onUpdated={(updated) => setUser(updated)}
+          onUpdated={(updated) => {
+            const cityChanged = updated.city !== user.city;
+            setUser(updated);
+            if (cityChanged) {
+              void refreshCart();
+            }
+          }}
           onLogout={handleLogout}
           returnFocusRef={profileTriggerRef}
         />

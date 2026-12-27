@@ -57,7 +57,7 @@ export function createGenieRouter(options?: CreateGenieRouterOptions): Router {
     res.flushHeaders();
 
     const controller = new AbortController();
-    req.on('close', () => {
+    res.on('close', () => {
       if (!res.writableEnded) {
         controller.abort();
       }

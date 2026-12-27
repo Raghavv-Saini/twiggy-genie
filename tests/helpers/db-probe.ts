@@ -1,7 +1,7 @@
 import { Pool } from 'pg';
 import { getEnv } from '../../src/config/env.js';
 
-const PROBE_TIMEOUT_MS = 3_000;
+const PROBE_TIMEOUT_MS = 8_000;
 
 let cachedReachabilityPromise: Promise<boolean> | null = null;
 

@@ -130,6 +130,10 @@ export async function updateProfile(userId: string, input: unknown): Promise<Pub
       );
     }
 
+    if (cityChanged) {
+      await client.query(`DELETE FROM carts WHERE user_id = $1`, [userId]);
+    }
+
     await client.query('COMMIT');
 
     return toPublicUser(updatedRow);
