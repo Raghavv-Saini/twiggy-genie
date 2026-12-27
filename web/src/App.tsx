@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApiRequestError,
   getCart,
@@ -20,7 +20,9 @@ export default function App() {
   const [bootstrapping, setBootstrapping] = useState(true);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
+  const profileTriggerRef = useRef<HTMLButtonElement>(null);
   const [mobileTab, setMobileTab] = useState<'chat' | 'cart'>('chat');
+  const closeProfile = useCallback(() => setProfileOpen(false), []);
 
   const [cart, setCart] = useState<CartView | null>(null);
   const [cartLoading, setCartLoading] = useState(false);
@@ -158,11 +160,19 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <a className="skip-link" href="#main-content">
+      <a
+        className="skip-link"
+        href="#main-content"
+        inert={profileOpen || undefined}
+      >
         Skip to main content
       </a>
 
-      <header className="app-header" role="banner">
+      <header
+        className="app-header"
+        role="banner"
+        inert={profileOpen || undefined}
+      >
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">
             T
@@ -187,21 +197,26 @@ export default function App() {
           </div>
 
           <button
+            ref={profileTriggerRef}
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={() => setProfileOpen(true)}
             aria-haspopup="dialog"
+            aria-expanded={profileOpen}
           >
             Profile
           </button>
         </div>
       </header>
 
-      <nav className="mobile-tabs" role="tablist" aria-label="Workspace view">
+      <nav
+        className="mobile-tabs"
+        aria-label="Workspace view"
+        inert={profileOpen || undefined}
+      >
         <button
           type="button"
-          role="tab"
-          aria-selected={mobileTab === 'chat'}
+          aria-pressed={mobileTab === 'chat'}
           className="mobile-tab"
           onClick={() => setMobileTab('chat')}
         >
@@ -209,8 +224,7 @@ export default function App() {
         </button>
         <button
           type="button"
-          role="tab"
-          aria-selected={mobileTab === 'cart'}
+          aria-pressed={mobileTab === 'cart'}
           className="mobile-tab"
           onClick={() => setMobileTab('cart')}
         >
@@ -221,7 +235,11 @@ export default function App() {
         </button>
       </nav>
 
-      <main id="main-content" className="workspace">
+      <main
+        id="main-content"
+        className="workspace"
+        inert={profileOpen || undefined}
+      >
         <div
           className={`workspace-pane ${
             mobileTab !== 'chat' ? 'is-hidden-mobile' : ''
@@ -255,9 +273,10 @@ export default function App() {
       {profileOpen && (
         <ProfilePanel
           user={user}
-          onClose={() => setProfileOpen(false)}
+          onClose={closeProfile}
           onUpdated={(updated) => setUser(updated)}
           onLogout={handleLogout}
+          returnFocusRef={profileTriggerRef}
         />
       )}
     </div>

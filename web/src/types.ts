@@ -130,9 +130,32 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   streaming?: boolean;
+  stopped?: boolean;
   error?: string;
   toolTrace: ToolTraceItem[];
   createdAt: number;
+}
+
+export interface GenieConversationMessage {
+  id: string;
+  conversation_id: string;
+  turn_index: number;
+  role: 'user' | 'assistant';
+  content: string;
+  tool_trace_json: GenieToolTraceEntry[];
+  created_at: string;
+}
+
+export interface GenieConversationDetail {
+  conversation: {
+    id: string;
+    turn_count: number;
+    updated_at: string;
+    pending_confirmation_id?: string | null;
+    pending_preview_turn?: number | null;
+    pending_high_value?: boolean;
+  };
+  messages: GenieConversationMessage[];
 }
 
 export interface GenieToolTraceEntry {
@@ -140,6 +163,7 @@ export interface GenieToolTraceEntry {
   args: Record<string, unknown>;
   ok: boolean;
   error_code?: string;
+  error_message?: string;
   result_summary?: string;
   duration_ms?: number;
 }

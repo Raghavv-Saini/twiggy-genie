@@ -4,6 +4,7 @@ import type {
   AuthResponse,
   CancelOrderData,
   CartView,
+  GenieConversationDetail,
   GenieSseEvent,
   LoginPayload,
   OrderSummary,
@@ -13,6 +14,7 @@ import type {
 } from './types';
 
 const TOKEN_STORAGE_KEY = 'twiggy_genie_token';
+const CONVERSATION_STORAGE_PREFIX = 'twiggy_genie_conversation:';
 
 let onUnauthorizedHandler: (() => void) | null = null;
 
@@ -38,6 +40,40 @@ export function setStoredToken(token: string | null): void {
   } catch {
     // Ignore storage errors (e.g. private mode restrictions)
   }
+}
+
+export function getStoredConversationId(userId: string): string | null {
+  try {
+    return window.localStorage.getItem(`${CONVERSATION_STORAGE_PREFIX}${userId}`);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredConversationId(
+  userId: string,
+  conversationId: string | null,
+): void {
+  try {
+    const key = `${CONVERSATION_STORAGE_PREFIX}${userId}`;
+    if (conversationId) {
+      window.localStorage.setItem(key, conversationId);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors (e.g. private mode restrictions)
+  }
+}
+
+export function getConversation(
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<GenieConversationDetail> {
+  return requestJson<GenieConversationDetail>(
+    `/api/genie/conversations/${encodeURIComponent(conversationId)}`,
+    { signal },
+  );
 }
 
 export class ApiRequestError extends Error {

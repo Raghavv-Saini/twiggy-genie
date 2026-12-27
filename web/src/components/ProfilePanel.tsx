@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type RefObject,
+} from 'react';
 import { ApiRequestError, updateProfile } from '../api';
 import {
   CITIES,
@@ -14,6 +20,7 @@ interface ProfilePanelProps {
   onClose: () => void;
   onUpdated: (user: PublicUser) => void;
   onLogout: () => Promise<void>;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 const DIET_LABELS: Record<Diet, string> = {
@@ -28,8 +35,11 @@ export function ProfilePanel({
   onClose,
   onUpdated,
   onLogout,
+  returnFocusRef,
 }: ProfilePanelProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
   const [city, setCity] = useState<City>(user.city);
   const [address, setAddress] = useState(user.address ?? '');
   const [diet, setDiet] = useState<Diet>(user.diet);
@@ -44,15 +54,68 @@ export function ProfilePanel({
   const [success, setSuccess] = useState<string | null>(null);
 
   useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     closeRef.current?.focus();
+
+    function getFocusableElements(): HTMLElement[] {
+      const dialog = dialogRef.current;
+      if (!dialog) return [];
+      const selector =
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      return Array.from(dialog.querySelectorAll<HTMLElement>(selector)).filter(
+        (el) => el.tabIndex !== -1,
+      );
+    }
+
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
-        onClose();
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusable = getFocusableElements();
+      if (focusable.length === 0) {
+        e.preventDefault();
+        dialog.focus();
+        return;
+      }
+
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) return;
+      const active = document.activeElement;
+
+      if (e.shiftKey) {
+        if (active === first || !dialog.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog.contains(active)) {
+        e.preventDefault();
+        first.focus();
       }
     }
+
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      const trigger = returnFocusRef?.current;
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      } else if (trigger && trigger.isConnected) {
+        trigger.focus();
+      }
+    };
+  }, [returnFocusRef]);
 
   function toggleAllergen(item: string) {
     setAllergens((prev) =>
@@ -129,10 +192,13 @@ export function ProfilePanel({
       }}
     >
       <div
+        ref={dialogRef}
+        id="profile-dialog"
         className="dialog-panel"
         role="dialog"
         aria-modal="true"
         aria-labelledby="profile-dialog-title"
+        tabIndex={-1}
       >
         <div className="dialog-header">
           <h2 id="profile-dialog-title">Profile &amp; Guardrails</h2>

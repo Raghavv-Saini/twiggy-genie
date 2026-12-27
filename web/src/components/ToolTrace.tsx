@@ -25,8 +25,8 @@ export function ToolTrace({ items, defaultExpanded = false }: ToolTraceProps) {
         onClick={() => setExpanded((prev) => !prev)}
       >
         <span>
-          {expanded ? '▾' : '▸'} Tool trace ({items.length}{' '}
-          {items.length === 1 ? 'call' : 'calls'})
+          <span aria-hidden="true">{expanded ? '▾' : '▸'}</span> Tool trace (
+          {items.length} {items.length === 1 ? 'call' : 'calls'})
           {pendingCount > 0 ? ' · running…' : ''}
         </span>
         {errorCount > 0 ? (

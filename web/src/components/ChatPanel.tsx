@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -6,8 +7,21 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
-import { ApiRequestError, streamGenieChat } from '../api';
-import type { CartView, ChatMessage, PublicUser, ToolTraceItem } from '../types';
+import {
+  ApiRequestError,
+  getConversation,
+  getStoredConversationId,
+  setStoredConversationId,
+  streamGenieChat,
+} from '../api';
+import type {
+  CartView,
+  ChatMessage,
+  GenieConversationMessage,
+  GenieToolTraceEntry,
+  PublicUser,
+  ToolTraceItem,
+} from '../types';
 import { ToolTrace } from './ToolTrace';
 
 interface ChatPanelProps {
@@ -25,6 +39,64 @@ const STARTER_PROMPTS = [
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+function normalizeToolTrace(raw: unknown, messageId: string): ToolTraceItem[] {
+  if (!Array.isArray(raw)) return [];
+  const trace: ToolTraceItem[] = [];
+  raw.forEach((entry, idx) => {
+    if (!entry || typeof entry !== 'object') return;
+    const item = entry as Partial<GenieToolTraceEntry>;
+    if (typeof item.tool !== 'string') return;
+    trace.push({
+      id: `${messageId}-t-${idx}`,
+      tool: item.tool,
+      args:
+        item.args && typeof item.args === 'object'
+          ? (item.args as Record<string, unknown>)
+          : {},
+      status: item.ok ? 'ok' : 'error',
+      error_code: typeof item.error_code === 'string' ? item.error_code : undefined,
+      error_message:
+        typeof item.error_message === 'string' ? item.error_message : undefined,
+      result_summary:
+        typeof item.result_summary === 'string' ? item.result_summary : undefined,
+      duration_ms: typeof item.duration_ms === 'number' ? item.duration_ms : undefined,
+    });
+  });
+  return trace;
+}
+
+function messageFromServer(raw: GenieConversationMessage, index: number): ChatMessage {
+  const parsedCreatedAt = Date.parse(raw.created_at);
+  const id = raw.id || `history-${index}`;
+  return {
+    id,
+    role: raw.role === 'assistant' ? 'assistant' : 'user',
+    content: typeof raw.content === 'string' ? raw.content : '',
+    streaming: false,
+    toolTrace: normalizeToolTrace(raw.tool_trace_json, id),
+    createdAt: Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : Date.now() + index,
+  };
+}
+
+function buildReplyAnnouncement(reply: string): string {
+  const normalized = reply.replace(/\s+/g, ' ').trim();
+  if (!normalized) return 'Genie finished responding.';
+  const maxLength = 400;
+  const excerpt =
+    normalized.length > maxLength
+      ? `${normalized.slice(0, maxLength)}…`
+      : normalized;
+  return `Genie replied: ${excerpt}`;
 }
 
 function renderInlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
@@ -126,20 +198,128 @@ export function ChatPanel({
   );
   const [isStreaming, setIsStreaming] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(() =>
+    Boolean(getStoredConversationId(user.id)),
+  );
+  const [historyNotice, setHistoryNotice] = useState<string | null>(null);
+  const [announcement, setAnnouncement] = useState('');
 
-  const endRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const activeAssistantIdRef = useRef<string | null>(null);
   const callStartedAtRef = useRef<Map<string, number>>(new Map());
+  const shouldAutoScrollRef = useRef(true);
+  const announceTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, isStreaming]);
+  const announce = useCallback((text: string) => {
+    setAnnouncement('');
+    if (announceTimerRef.current !== null) {
+      window.clearTimeout(announceTimerRef.current);
+    }
+    announceTimerRef.current = window.setTimeout(() => {
+      announceTimerRef.current = null;
+      setAnnouncement(text);
+    }, 60);
+  }, []);
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      abortRef.current = null;
+      activeAssistantIdRef.current = null;
+      if (announceTimerRef.current !== null) {
+        window.clearTimeout(announceTimerRef.current);
+        announceTimerRef.current = null;
+      }
     };
   }, []);
+
+  // Rehydrate the latest conversation for this user from the server. The cart
+  // and orders are loaded separately via REST by App.
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    const storedId = getStoredConversationId(user.id);
+
+    setMessages([]);
+    setConversationId(undefined);
+    setChatError(null);
+    setHistoryNotice(null);
+    setHistoryLoading(Boolean(storedId));
+
+    if (!storedId) {
+      setHistoryLoading(false);
+      return () => {
+        cancelled = true;
+        controller.abort();
+      };
+    }
+
+    async function loadConversation() {
+      try {
+        const detail = await getConversation(storedId as string, controller.signal);
+        if (cancelled) return;
+        const rehydrated = detail.messages.map(messageFromServer);
+        shouldAutoScrollRef.current = true;
+        rememberConversationId(detail.conversation.id);
+        setMessages(rehydrated);
+        if (rehydrated.length > 0) {
+          announce('Previous conversation loaded.');
+        }
+      } catch (err) {
+        if (cancelled || controller.signal.aborted) return;
+        if (err instanceof ApiRequestError && err.status === 401) return;
+        const unavailable =
+          err instanceof ApiRequestError &&
+          (err.status === 400 ||
+            err.status === 404 ||
+            err.code === 'NOT_FOUND' ||
+            err.code === 'INVALID_ARGUMENTS');
+        if (unavailable) {
+          setStoredConversationId(user.id, null);
+          setHistoryNotice(
+            'Previous conversation is no longer available. Starting a new chat.',
+          );
+        } else {
+          setHistoryNotice('Could not load your previous conversation.');
+        }
+      } finally {
+        if (!cancelled) setHistoryLoading(false);
+      }
+    }
+
+    void loadConversation();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [user.id, announce]);
+
+  useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    container.scrollTo({
+      top: container.scrollHeight,
+      behavior:
+        prefersReducedMotion() || isStreaming || historyLoading ? 'auto' : 'smooth',
+    });
+  }, [messages, isStreaming, historyLoading]);
+
+  function handleMessagesScroll() {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    shouldAutoScrollRef.current = distanceFromBottom <= 96;
+  }
+
+  function rememberConversationId(id: string) {
+    setConversationId(id);
+    setStoredConversationId(user.id, id);
+  }
 
   function updateAssistantMessage(
     assistantId: string,
@@ -152,10 +332,12 @@ export function ChatPanel({
 
   async function sendMessage(rawText: string) {
     const text = rawText.trim();
-    if (!text || isStreaming) return;
+    if (!text || isStreaming || historyLoading) return;
 
     setChatError(null);
+    setHistoryNotice(null);
     setInput('');
+    shouldAutoScrollRef.current = true;
 
     const userMsg: ChatMessage = {
       id: makeId('user'),
@@ -177,6 +359,7 @@ export function ChatPanel({
 
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
     setIsStreaming(true);
+    activeAssistantIdRef.current = assistantId;
     callStartedAtRef.current.clear();
 
     const controller = new AbortController();
@@ -188,9 +371,10 @@ export function ChatPanel({
         conversationId,
         signal: controller.signal,
         onEvent: (event) => {
+          if (controller.signal.aborted) return;
           switch (event.event) {
             case 'conversation':
-              setConversationId(event.data.conversation_id);
+              rememberConversationId(event.data.conversation_id);
               break;
 
             case 'tool_call': {
@@ -252,7 +436,7 @@ export function ChatPanel({
               break;
 
             case 'done': {
-              setConversationId(event.data.conversation_id);
+              rememberConversationId(event.data.conversation_id);
               const serverTrace = event.data.tool_trace;
               updateAssistantMessage(assistantId, (msg) => {
                 const mergedTrace: ToolTraceItem[] =
@@ -277,6 +461,7 @@ export function ChatPanel({
                   toolTrace: mergedTrace,
                 };
               });
+              announce(buildReplyAnnouncement(event.data.reply));
               break;
             }
 
@@ -297,7 +482,15 @@ export function ChatPanel({
         msg.streaming ? { ...msg, streaming: false } : msg,
       );
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        updateAssistantMessage(assistantId, (msg) => ({
+          ...msg,
+          streaming: false,
+          stopped: true,
+        }));
         return;
       }
       const message =
@@ -311,9 +504,29 @@ export function ChatPanel({
         error: message,
       }));
     } finally {
-      setIsStreaming(false);
-      abortRef.current = null;
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        activeAssistantIdRef.current = null;
+        setIsStreaming(false);
+      }
     }
+  }
+
+  function handleStop() {
+    const controller = abortRef.current;
+    if (!controller) return;
+    const assistantId = activeAssistantIdRef.current;
+    controller.abort();
+    abortRef.current = null;
+    activeAssistantIdRef.current = null;
+    if (assistantId) {
+      updateAssistantMessage(assistantId, (msg) =>
+        msg.streaming ? { ...msg, streaming: false, stopped: true } : msg,
+      );
+    }
+    setIsStreaming(false);
+    announce('Response stopped.');
+    window.setTimeout(() => inputRef.current?.focus(), 0);
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -330,10 +543,16 @@ export function ChatPanel({
 
   function handleNewChat() {
     abortRef.current?.abort();
+    abortRef.current = null;
+    activeAssistantIdRef.current = null;
     setMessages([]);
     setConversationId(undefined);
+    setStoredConversationId(user.id, null);
     setChatError(null);
+    setHistoryNotice(null);
     setIsStreaming(false);
+    announce('Started a new chat.');
+    window.setTimeout(() => inputRef.current?.focus(), 0);
   }
 
   return (
@@ -349,12 +568,11 @@ export function ChatPanel({
           </p>
         </div>
 
-        {messages.length > 0 && (
+        {(messages.length > 0 || Boolean(conversationId)) && (
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={handleNewChat}
-            disabled={isStreaming}
           >
             New chat
           </button>
@@ -362,13 +580,27 @@ export function ChatPanel({
       </div>
 
       <div
-        className="chat-messages"
-        role="log"
+        className="sr-only"
+        role="status"
         aria-live="polite"
-        aria-relevant="additions text"
-        aria-label="Conversation messages"
+        aria-atomic="true"
       >
-        {messages.length === 0 ? (
+        {announcement}
+      </div>
+
+      <div
+        ref={scrollContainerRef}
+        className="chat-messages"
+        role="region"
+        aria-label="Conversation messages"
+        aria-busy={historyLoading || isStreaming}
+        onScroll={handleMessagesScroll}
+      >
+        {historyLoading ? (
+          <div className="chat-empty">
+            <p role="status">Loading your previous conversation…</p>
+          </div>
+        ) : messages.length === 0 ? (
           <div className="chat-empty">
             <h3>What are you craving tonight?</h3>
             <p>
@@ -382,7 +614,7 @@ export function ChatPanel({
                   type="button"
                   className="starter-btn"
                   onClick={() => void sendMessage(prompt)}
-                  disabled={isStreaming}
+                  disabled={isStreaming || historyLoading}
                 >
                   {prompt}
                 </button>
@@ -396,6 +628,7 @@ export function ChatPanel({
               className={`message-row ${
                 msg.role === 'user' ? 'message-row-user' : 'message-row-assistant'
               }`}
+              aria-busy={msg.streaming || undefined}
             >
               <span className="message-author">
                 {msg.role === 'user' ? 'You' : 'Genie'}
@@ -421,10 +654,18 @@ export function ChatPanel({
                       </span>
                     ) : null}
 
+                    {msg.stopped && !msg.error && (
+                      <p
+                        className="message-stopped"
+                        style={{ marginTop: msg.content ? '0.5rem' : 0 }}
+                      >
+                        Response stopped.
+                      </p>
+                    )}
+
                     {msg.error && (
                       <div
                         className="alert alert-error"
-                        role="alert"
                         style={{ marginTop: msg.content ? '0.75rem' : 0 }}
                       >
                         {msg.error}
@@ -441,10 +682,19 @@ export function ChatPanel({
             </article>
           ))
         )}
-        <div ref={endRef} />
       </div>
 
       <div className="chat-composer">
+        {historyNotice && (
+          <div
+            className="alert alert-info"
+            role="status"
+            style={{ marginBottom: '0.5rem' }}
+          >
+            {historyNotice}
+          </div>
+        )}
+
         {chatError && (
           <div
             className="alert alert-error"
@@ -460,6 +710,7 @@ export function ChatPanel({
             Message Genie
           </label>
           <textarea
+            ref={inputRef}
             id="chat-input"
             className="textarea chat-composer-input"
             rows={1}
@@ -467,15 +718,26 @@ export function ChatPanel({
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder="Ask Genie for a meal, edit your cart, or confirm an order…"
-            disabled={isStreaming}
+            disabled={isStreaming || historyLoading}
           />
-          <button
-            type="submit"
-            className="btn btn-primary"
-            disabled={isStreaming || input.trim().length === 0}
-          >
-            {isStreaming ? 'Sending…' : 'Send'}
-          </button>
+          {isStreaming ? (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleStop}
+              aria-label="Stop generating response"
+            >
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={historyLoading || input.trim().length === 0}
+            >
+              Send
+            </button>
+          )}
         </form>
       </div>
     </section>

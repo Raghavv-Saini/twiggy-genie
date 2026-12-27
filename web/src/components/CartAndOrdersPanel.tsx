@@ -204,6 +204,7 @@ export function CartAndOrdersPanel({
                           type="button"
                           className="btn btn-ghost btn-sm"
                           disabled={busy}
+                          aria-label={`Remove ${item.name} from cart`}
                           onClick={() => void handleRemove(item.dish_id)}
                         >
                           Remove
@@ -306,6 +307,7 @@ export function CartAndOrdersPanel({
                           type="button"
                           className="btn btn-danger btn-sm"
                           disabled={cancelling}
+                          aria-label={`Cancel order from ${order.restaurant_name}`}
                           onClick={() => void handleCancel(order.order_id)}
                         >
                           {cancelling ? 'Cancelling…' : 'Cancel'}

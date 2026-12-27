@@ -529,7 +529,7 @@ textarea {
   cursor: pointer;
 }
 
-.mobile-tab[aria-selected='true'] {
+.mobile-tab[aria-pressed='true'] {
   color: var(--accent);
   border-bottom-color: var(--accent);
 }
@@ -633,7 +633,7 @@ textarea {
   cursor: pointer;
 }
 
-.auth-tab[aria-selected='true'] {
+.auth-tab[aria-pressed='true'] {
   background: var(--bg-surface);
   color: var(--accent);
   border-bottom-color: var(--accent);
@@ -785,6 +785,12 @@ textarea {
   border-bottom-left-radius: 3px;
   box-shadow: var(--shadow-xs);
   width: 100%;
+}
+
+.message-stopped {
+  font-size: 0.78rem;
+  font-style: italic;
+  color: var(--text-muted);
 }
 
 .typing-indicator {
@@ -1267,4 +1273,24 @@ textarea {
   justify-content: center;
   color: var(--text-secondary);
   font-weight: 500;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .typing-dots span {
+    animation: none;
+    opacity: 0.65;
+  }
+
+  .skeleton {
+    animation: none;
+  }
 }

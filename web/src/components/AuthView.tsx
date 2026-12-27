@@ -120,13 +120,11 @@ export function AuthView({ initialError = null, onAuthenticated }: AuthViewProps
           </p>
         </div>
 
-        <div className="auth-tabs" role="tablist" aria-label="Authentication mode">
+        <div className="auth-tabs" role="group" aria-label="Authentication mode">
           <button
             type="button"
-            role="tab"
             id="tab-login"
-            aria-selected={mode === 'login'}
-            aria-controls="auth-form-panel"
+            aria-pressed={mode === 'login'}
             className="auth-tab"
             onClick={() => {
               setMode('login');
@@ -137,10 +135,8 @@ export function AuthView({ initialError = null, onAuthenticated }: AuthViewProps
           </button>
           <button
             type="button"
-            role="tab"
             id="tab-signup"
-            aria-selected={mode === 'signup'}
-            aria-controls="auth-form-panel"
+            aria-pressed={mode === 'signup'}
             className="auth-tab"
             onClick={() => {
               setMode('signup');
@@ -153,8 +149,6 @@ export function AuthView({ initialError = null, onAuthenticated }: AuthViewProps
 
         <form
           id="auth-form-panel"
-          role="tabpanel"
-          aria-labelledby={mode === 'login' ? 'tab-login' : 'tab-signup'}
           className="auth-form"
           onSubmit={handleSubmit}
         >
