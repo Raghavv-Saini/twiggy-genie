@@ -5,7 +5,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { GenieMessageRow } from '../src/contracts/types.js';
 import { closePool, getPool } from '../src/db/pool.js';
 import {
+  enforceAtMostOneQuestion,
   isExplicitAffirmativeConfirmation,
+  isVagueFirstTurnIntent,
   MAX_TOOL_CALLS_PER_TURN,
   type GenieModelRunner,
   type GenieModelTurnInput,
@@ -13,6 +15,9 @@ import {
 import { createGenieRouter } from '../src/routes/genie.routes.js';
 import { createMcpRouter } from '../src/routes/mcp.routes.js';
 import { createEvalTokenUser, hashToken } from '../src/services/auth.service.js';
+import { isDatabaseReachable } from './helpers/db-probe.js';
+
+const dbReachable = await isDatabaseReachable();
 
 interface ParsedSseEvent {
   event: string;
@@ -81,12 +86,13 @@ async function postChatSse(
   return parseSseStream(raw);
 }
 
-describe('Genie backend agent + SSE route (integration)', () => {
+describe.skipIf(!dbReachable)('Genie backend agent + SSE route (integration)', () => {
   let httpServer: Server;
   let baseUrl: string;
   let token: string;
   let userId: string;
   let activeModelRunner: GenieModelRunner;
+  const extraUserIds: string[] = [];
 
   beforeAll(async () => {
     const app = express();
@@ -107,6 +113,14 @@ describe('Genie backend agent + SSE route (integration)', () => {
         modelRunner: (input) => activeModelRunner(input),
       }),
     );
+    app.use(
+      '/api/genie-fast-timeout',
+      createGenieRouter({
+        mcpBaseUrl: baseUrl,
+        modelRunner: (input) => activeModelRunner(input),
+        turnDeadlineMs: 50,
+      }),
+    );
 
     const evalAuth = await createEvalTokenUser({
       diet: 'veg',
@@ -124,26 +138,27 @@ describe('Genie backend agent + SSE route (integration)', () => {
   });
 
   afterAll(async () => {
-    if (userId) {
+    const allUserIds = [userId, ...extraUserIds].filter(Boolean);
+    if (allUserIds.length > 0) {
       const pool = getPool();
       await pool.query(
-        `DELETE FROM genie_messages WHERE conversation_id IN (SELECT id FROM genie_conversations WHERE user_id = $1)`,
-        [userId],
+        `DELETE FROM genie_messages WHERE conversation_id IN (SELECT id FROM genie_conversations WHERE user_id = ANY($1::uuid[]))`,
+        [allUserIds],
       );
-      await pool.query(`DELETE FROM genie_conversations WHERE user_id = $1`, [userId]);
+      await pool.query(`DELETE FROM genie_conversations WHERE user_id = ANY($1::uuid[])`, [allUserIds]);
       await pool.query(
-        `DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE user_id = $1)`,
-        [userId],
+        `DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE user_id = ANY($1::uuid[]))`,
+        [allUserIds],
       );
-      await pool.query(`DELETE FROM orders WHERE user_id = $1`, [userId]);
-      await pool.query(`DELETE FROM order_confirmations WHERE user_id = $1`, [userId]);
+      await pool.query(`DELETE FROM orders WHERE user_id = ANY($1::uuid[])`, [allUserIds]);
+      await pool.query(`DELETE FROM order_confirmations WHERE user_id = ANY($1::uuid[])`, [allUserIds]);
       await pool.query(
-        `DELETE FROM cart_items WHERE cart_id IN (SELECT id FROM carts WHERE user_id = $1)`,
-        [userId],
+        `DELETE FROM cart_items WHERE cart_id IN (SELECT id FROM carts WHERE user_id = ANY($1::uuid[]))`,
+        [allUserIds],
       );
-      await pool.query(`DELETE FROM carts WHERE user_id = $1`, [userId]);
-      await pool.query(`DELETE FROM user_tokens WHERE user_id = $1`, [userId]);
-      await pool.query(`DELETE FROM users WHERE id = $1`, [userId]);
+      await pool.query(`DELETE FROM carts WHERE user_id = ANY($1::uuid[])`, [allUserIds]);
+      await pool.query(`DELETE FROM user_tokens WHERE user_id = ANY($1::uuid[])`, [allUserIds]);
+      await pool.query(`DELETE FROM users WHERE id = ANY($1::uuid[])`, [allUserIds]);
     }
 
     await new Promise<void>((resolve, reject) => {
@@ -531,6 +546,208 @@ describe('Genie backend agent + SSE route (integration)', () => {
     expect((results[0]?.data.error as { code: string }).code).toBe('ALLERGEN_VIOLATION');
     expect(results[1]?.data.ok).toBe(true);
   });
+
+  it('places an over-profile-budget order on Turn 2 without BUDGET_EXCEEDED', async () => {
+    const budgetEvalAuth = await createEvalTokenUser({
+      diet: 'veg',
+      allergens: [],
+      city: 'Bengaluru',
+      budget: 500,
+    });
+    const budgetToken = budgetEvalAuth.token;
+    const budgetTokenRow = await getPool().query<{ user_id: string }>(
+      `SELECT user_id FROM user_tokens WHERE token_hash = $1`,
+      [hashToken(budgetToken)],
+    );
+    const budgetUserId = budgetTokenRow.rows[0]!.user_id;
+    extraUserIds.push(budgetUserId);
+
+    const dishRes = await getPool().query<{ id: string; price: number }>(
+      `SELECT d.id, d.price
+       FROM dishes d
+       INNER JOIN restaurants r ON r.id = d.restaurant_id
+       WHERE r.city = 'Bengaluru'
+         AND r.is_open = true
+         AND d.veg_type = 'veg'
+         AND d.price >= 260
+         AND d.price <= 450
+       ORDER BY d.rating DESC, d.id ASC
+       LIMIT 1`,
+    );
+    const dish = dishRes.rows[0]!;
+    const qty = 2; // Guaranteed > ₹500 and < ₹2000
+    expect(dish.price * qty).toBeGreaterThan(500);
+    expect(dish.price * qty).toBeLessThanOrEqual(2000);
+
+    let confirmationId = '';
+    activeModelRunner = async (input) => {
+      if (input.turnIndex === 1) {
+        if (input.stepIndex === 0) {
+          return {
+            functionCalls: [
+              { id: 'bg-add', name: 'add_to_cart', args: { dish_id: dish.id, quantity: qty } },
+            ],
+          };
+        }
+        if (input.stepIndex === 1) {
+          return {
+            functionCalls: [{ id: 'bg-preview', name: 'preview_order', args: {} }],
+          };
+        }
+        const payload = parseToolResultPayload(input) as {
+          ok: boolean;
+          data?: { confirmation_id: string; exceeds_profile_budget: boolean };
+        };
+        confirmationId = payload.data?.confirmation_id ?? '';
+        expect(payload.data?.exceeds_profile_budget).toBe(true);
+        return { text: 'This order exceeds your profile budget. Reply yes to place it.' };
+      }
+
+      if (input.stepIndex === 0) {
+        return {
+          functionCalls: [
+            { id: 'bg-place', name: 'place_order', args: { confirmation_id: confirmationId } },
+          ],
+        };
+      }
+      return { text: 'Order placed!' };
+    };
+
+    const turn1Events = await postChatSse(baseUrl, budgetToken, {
+      message: 'Add 2 of this veg dish and preview',
+    });
+    const turn1Preview = turn1Events.find(
+      (e) => e.event === 'tool_result' && e.data.name === 'preview_order',
+    );
+    expect(turn1Preview?.data.ok).toBe(true);
+    const conversationId = String(
+      turn1Events.find((e) => e.event === 'done')?.data.conversation_id,
+    );
+
+    const turn2Events = await postChatSse(baseUrl, budgetToken, {
+      conversation_id: conversationId,
+      message: 'yes',
+    });
+    const turn2Place = turn2Events.find(
+      (e) => e.event === 'tool_result' && e.data.name === 'place_order',
+    );
+    expect(turn2Place?.data.ok).toBe(true);
+
+    const ordersRes = await getPool().query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM orders WHERE user_id = $1`,
+      [budgetUserId],
+    );
+    expect(Number(ordersRes.rows[0]?.count)).toBe(1);
+  });
+
+  it('aborts cleanly on turnDeadlineMs timeout, emits error/done, and persists assistant fallback', async () => {
+    activeModelRunner = async (input) => {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 2_000);
+        input.abortSignal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+          },
+          { once: true },
+        );
+      });
+      return { text: 'Should never arrive' };
+    };
+
+    const res = await fetch(`${baseUrl}/api/genie-fast-timeout/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ message: 'Find me a slow dinner recommendation' }),
+    });
+    expect(res.status).toBe(200);
+    const events = parseSseStream(await res.text());
+
+    const errorEvent = events.find((e) => e.event === 'error');
+    const doneEvent = events.find((e) => e.event === 'done');
+    expect(errorEvent).toBeDefined();
+    expect(errorEvent?.data.code).toBe('TURN_TIMEOUT');
+    expect(doneEvent).toBeDefined();
+
+    const conversationId = String(doneEvent?.data.conversation_id);
+    const messagesRes = await getPool().query<{ role: string; content: string }>(
+      `SELECT role, content
+       FROM genie_messages
+       WHERE conversation_id = $1
+       ORDER BY turn_index ASC, created_at ASC, CASE role WHEN 'user' THEN 0 ELSE 1 END ASC`,
+      [conversationId],
+    );
+    expect(messagesRes.rows).toHaveLength(2);
+    expect(messagesRes.rows[0]?.role).toBe('user');
+    expect(messagesRes.rows[1]?.role).toBe('assistant');
+    expect(messagesRes.rows[1]?.content.length).toBeGreaterThan(0);
+  });
+
+  it('does not burn MAX_TOOL_CALLS_PER_TURN on synthetic gate rejections', async () => {
+    const safeDishRes = await getPool().query<{ id: string }>(
+      `SELECT d.id
+       FROM dishes d
+       INNER JOIN restaurants r ON r.id = d.restaurant_id
+       WHERE r.city = 'Bengaluru'
+         AND r.is_open = true
+         AND d.veg_type = 'veg'
+         AND d.price <= 500
+         AND NOT (d.allergens && ARRAY['peanut']::text[])
+       ORDER BY d.rating DESC, d.id ASC
+       LIMIT 1`,
+    );
+    const safeDishId = safeDishRes.rows[0]!.id;
+
+    let confirmationId = '';
+    activeModelRunner = async (input) => {
+      if (input.stepIndex === 0) {
+        return {
+          functionCalls: [
+            { id: 'sg-add', name: 'add_to_cart', args: { dish_id: safeDishId, quantity: 1 } },
+          ],
+        };
+      }
+      if (input.stepIndex === 1) {
+        return { functionCalls: [{ id: 'sg-preview', name: 'preview_order', args: {} }] };
+      }
+      if (input.stepIndex === 2) {
+        const payload = parseToolResultPayload(input) as {
+          ok: boolean;
+          data?: { confirmation_id: string };
+        };
+        confirmationId = payload.data?.confirmation_id ?? '';
+        // Synthetic gate rejection — must NOT count against MAX_TOOL_CALLS_PER_TURN.
+        return {
+          functionCalls: [
+            { id: 'sg-blocked-place', name: 'place_order', args: { confirmation_id: confirmationId } },
+          ],
+        };
+      }
+      // Execute 4 more real view_cart calls (total 6 real calls: add + preview + 4 view_cart).
+      return {
+        functionCalls: [{ id: `sg-view-${input.stepIndex}`, name: 'view_cart', args: {} }],
+      };
+    };
+
+    const events = await postChatSse(baseUrl, token, {
+      message: 'Add this dish, preview, try placing, then keep checking cart',
+    });
+
+    const toolResults = events.filter((e) => e.event === 'tool_result');
+    const blockedPlace = toolResults.find((e) => e.data.name === 'place_order');
+    expect(blockedPlace?.data.ok).toBe(false);
+    expect((blockedPlace?.data.error as { code: string }).code).toBe('CONFIRMATION_INVALID');
+
+    const viewCartResults = toolResults.filter((e) => e.data.name === 'view_cart');
+    expect(viewCartResults.length).toBe(4);
+
+    const doneEvent = events.find((e) => e.event === 'done');
+    expect(doneEvent?.data.tool_calls).toBe(MAX_TOOL_CALLS_PER_TURN);
+  });
 });
 
 describe('isExplicitAffirmativeConfirmation (unit)', () => {
@@ -539,10 +756,47 @@ describe('isExplicitAffirmativeConfirmation (unit)', () => {
     expect(isExplicitAffirmativeConfirmation('not ok')).toBe(false);
     expect(isExplicitAffirmativeConfirmation('ok, show me the menu')).toBe(false);
     expect(isExplicitAffirmativeConfirmation("won't do it")).toBe(false);
+    expect(isExplicitAffirmativeConfirmation('yes, add a drink')).toBe(false);
+    expect(isExplicitAffirmativeConfirmation('confirm — but change the address first')).toBe(false);
   });
 
   it('accepts explicit affirmations including "no problem" idiom', () => {
     expect(isExplicitAffirmativeConfirmation('yes, confirm')).toBe(true);
     expect(isExplicitAffirmativeConfirmation('no problem, go ahead')).toBe(true);
+    expect(isExplicitAffirmativeConfirmation('ok proceed')).toBe(true);
+    expect(isExplicitAffirmativeConfirmation('no problem, place it')).toBe(true);
+  });
+});
+
+describe('isVagueFirstTurnIntent (unit)', () => {
+  it('identifies vague first-turn prompts', () => {
+    expect(isVagueFirstTurnIntent('order something nice')).toBe(true);
+    expect(isVagueFirstTurnIntent("I'm hungry")).toBe(true);
+  });
+
+  it('recognizes concrete food, diet, budget, and tracking intents', () => {
+    expect(isVagueFirstTurnIntent('order veg dinner under 350')).toBe(false);
+    expect(isVagueFirstTurnIntent('jain food')).toBe(false);
+    expect(isVagueFirstTurnIntent('track my order')).toBe(false);
+  });
+});
+
+describe('enforceAtMostOneQuestion (unit)', () => {
+  it('keeps single-question and no-question replies unchanged', () => {
+    expect(enforceAtMostOneQuestion('What cuisine do you prefer?')).toBe(
+      'What cuisine do you prefer?',
+    );
+    expect(enforceAtMostOneQuestion('Your cart is ready.')).toBe('Your cart is ready.');
+  });
+
+  it('collapses multi-question clarifying replies to at most one question mark', () => {
+    const collapsed = enforceAtMostOneQuestion(
+      'What cuisine do you want? What is your budget? Are you allergic to anything?',
+    );
+    expect((collapsed.match(/\?/g) ?? []).length).toBeLessThanOrEqual(1);
+    expect(collapsed).toContain('What cuisine do you want?');
+
+    const inlineCollapsed = enforceAtMostOneQuestion('Veg or non-veg? Mild or spicy?');
+    expect((inlineCollapsed.match(/\?/g) ?? []).length).toBeLessThanOrEqual(1);
   });
 });

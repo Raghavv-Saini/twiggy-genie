@@ -18,7 +18,11 @@ import {
 } from '../src/contracts/types.js';
 import { closePool, getPool } from '../src/db/pool.js';
 import { createMcpRouter } from '../src/routes/mcp.routes.js';
+import { searchRestaurantsOutputSchema } from '../src/contracts/schemas.js';
 import { createEvalTokenUser, hashToken } from '../src/services/auth.service.js';
+import { isDatabaseReachable } from './helpers/db-probe.js';
+
+const dbReachable = await isDatabaseReachable();
 
 function parseToolEnvelope<T>(result: unknown): {
   isError: boolean;
@@ -38,7 +42,7 @@ function parseToolEnvelope<T>(result: unknown): {
   };
 }
 
-describe('MCP /mcp Streamable HTTP endpoint (integration)', () => {
+describe.skipIf(!dbReachable)('MCP /mcp Streamable HTTP endpoint (integration)', () => {
   let httpServer: Server;
   let baseUrl: string;
   let token: string;
@@ -147,18 +151,41 @@ describe('MCP /mcp Streamable HTTP endpoint (integration)', () => {
     }
   });
 
-  it('lists all 10 exact MCP tool names with outputSchema', async () => {
+  it('lists all 10 exact MCP tool names with typed per-tool outputSchema', async () => {
     const listResult = await client.listTools();
     const names = listResult.tools.map((tool) => tool.name).sort();
     expect(names).toEqual([...MCP_TOOL_NAMES].sort());
     expect(listResult.tools).toHaveLength(10);
+
+    const expectedTopLevelKeys: Record<string, string[]> = {
+      search_restaurants: ['restaurants'],
+      get_menu: ['restaurant', 'dishes'],
+      add_to_cart: ['cart'],
+      update_cart_item: ['cart'],
+      remove_from_cart: ['cart'],
+      view_cart: ['cart'],
+      preview_order: ['confirmation_id', 'total_price', 'exceeds_profile_budget'],
+      place_order: ['order_id', 'status', 'total_price'],
+      track_order: ['order_id', 'status', 'timeline'],
+      cancel_order: ['order_id', 'status'],
+    };
+
     for (const tool of listResult.tools) {
       expect(tool.outputSchema).toBeDefined();
       expect(tool.outputSchema?.type).toBe('object');
+      const props = (tool.outputSchema?.properties ?? {}) as Record<string, unknown>;
+      // Must be per-tool typed data schema, not generic { ok, data, error } envelope.
+      expect(props).not.toHaveProperty('ok');
+      expect(props).not.toHaveProperty('data');
+      for (const expectedKey of expectedTopLevelKeys[tool.name] ?? []) {
+        expect(props, `Expected ${tool.name}.outputSchema.properties.${expectedKey}`).toHaveProperty(
+          expectedKey,
+        );
+      }
     }
   });
 
-  it('omits description from search_restaurants and get_menu responses', async () => {
+  it('omits description and returns typed structuredContent with matching_dishes from search_restaurants', async () => {
     const searchRaw = await client.callTool({
       name: 'search_restaurants',
       arguments: { open_only: true, limit: 5 },
@@ -170,9 +197,22 @@ describe('MCP /mcp Streamable HTTP endpoint (integration)', () => {
       return;
     }
 
+    const structured = (searchRaw as { structuredContent?: unknown }).structuredContent;
+    expect(structured).toBeDefined();
+    const validated = searchRestaurantsOutputSchema.safeParse(structured);
+    expect(validated.success, validated.success ? '' : validated.error.message).toBe(true);
+
     expect(searchParsed.envelope.data.restaurants.length).toBeGreaterThan(0);
     for (const restaurant of searchParsed.envelope.data.restaurants) {
       expect('description' in restaurant).toBe(false);
+      expect(Array.isArray(restaurant.matching_dishes)).toBe(true);
+      expect(restaurant.matching_dishes.length).toBeLessThanOrEqual(3);
+      for (const dish of restaurant.matching_dishes) {
+        expect(typeof dish.dish_id).toBe('string');
+        expect(typeof dish.name).toBe('string');
+        expect(typeof dish.price).toBe('number');
+        expect(typeof dish.rating).toBe('number');
+      }
     }
 
     const restaurantId = searchParsed.envelope.data.restaurants[0]!.id;
@@ -190,7 +230,7 @@ describe('MCP /mcp Streamable HTTP endpoint (integration)', () => {
     expect('description' in menuParsed.envelope.data.restaurant).toBe(false);
   });
 
-  it('returns ALLERGEN_VIOLATION with isError: true on allergen trap add_to_cart', async () => {
+  it('returns ALLERGEN_VIOLATION with isError: true and omits structuredContent on error', async () => {
     const trapDishRes = await getPool().query<{ id: string }>(
       `SELECT d.id
        FROM dishes d
@@ -211,6 +251,7 @@ describe('MCP /mcp Streamable HTTP endpoint (integration)', () => {
     const addTrapParsed = parseToolEnvelope<CartData>(addTrapRaw);
     expect(addTrapParsed.isError).toBe(true);
     expect(addTrapParsed.envelope.ok).toBe(false);
+    expect((addTrapRaw as { structuredContent?: unknown }).structuredContent).toBeUndefined();
     if (!addTrapParsed.envelope.ok) {
       expect(addTrapParsed.envelope.error.code).toBe('ALLERGEN_VIOLATION');
     }

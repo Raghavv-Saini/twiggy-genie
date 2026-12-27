@@ -3,6 +3,9 @@ import request from 'supertest';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import { closePool, getPool } from '../src/db/pool.js';
+import { isDatabaseReachable } from './helpers/db-probe.js';
+
+const dbReachable = await isDatabaseReachable();
 
 function uniqueEmail(prefix = 't8'): string {
   return `${prefix}-${randomUUID()}@example.test`;
@@ -25,7 +28,7 @@ function hasDescriptionKey(value: unknown): boolean {
   return false;
 }
 
-describe('Express REST API (Neon integration)', () => {
+describe.skipIf(!dbReachable)('Express REST API (Neon integration)', () => {
   const app = createApp();
   const createdUserIds: string[] = [];
 
@@ -216,5 +219,23 @@ describe('Express REST API (Neon integration)', () => {
     expect(cancelRes.status).toBe(200);
     expect(cancelRes.body.ok).toBe(true);
     expect(cancelRes.body.data.status).toBe('CANCELLED');
+  });
+});
+
+describe('Rate limiter middleware (DB-free)', () => {
+  it('returns HTTP 429 when exceeding the burst limit on /api/auth/login', async () => {
+    const app = createApp({ enableRateLimit: true });
+
+    // Send 30 invalid login requests (rejected by Zod before touching Postgres).
+    for (let i = 0; i < 30; i += 1) {
+      const res = await request(app).post('/api/auth/login').send({});
+      expect(res.status).toBe(400);
+    }
+
+    // The 31st request within the 60s window must be rejected with 429.
+    const limited = await request(app).post('/api/auth/login').send({});
+    expect(limited.status).toBe(429);
+    expect(limited.body.ok).toBe(false);
+    expect(limited.headers['retry-after']).toBeDefined();
   });
 });

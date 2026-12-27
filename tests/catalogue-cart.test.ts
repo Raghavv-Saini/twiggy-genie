@@ -1,8 +1,16 @@
 import crypto from 'node:crypto';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AppError } from '../src/contracts/errors.js';
+import { AppError, type ApiEnvelope } from '../src/contracts/errors.js';
+import {
+  evalTokenSchema,
+  signupSchema,
+  updateProfileSchema,
+} from '../src/contracts/schemas.js';
 import type { City, Diet, UserRow } from '../src/contracts/types.js';
 import { closePool, getPool } from '../src/db/pool.js';
+import { createUserMcpServer } from '../src/mcp/server.js';
 import {
   addToCart,
   removeFromCart,
@@ -10,6 +18,9 @@ import {
   viewCart,
 } from '../src/services/cart.service.js';
 import { getMenu, searchRestaurants } from '../src/services/catalogue.service.js';
+import { isDatabaseReachable } from './helpers/db-probe.js';
+
+const dbReachable = await isDatabaseReachable();
 
 function assertNoDescriptionKey(value: unknown, path = 'root'): void {
   if (value === null || value === undefined || typeof value !== 'object') {
@@ -40,7 +51,25 @@ async function expectAppError(
   }
 }
 
-describe('Catalogue & Cart services (integration)', () => {
+function parseToolEnvelope<T>(result: unknown): {
+  isError: boolean;
+  envelope: ApiEnvelope<T>;
+} {
+  const res = result as {
+    isError?: boolean;
+    content?: Array<{ type: string; text?: string }>;
+  };
+  const textPart = res.content?.find((part) => part.type === 'text');
+  if (!textPart || typeof textPart.text !== 'string') {
+    throw new Error(`Expected text content in MCP tool result, got: ${JSON.stringify(result)}`);
+  }
+  return {
+    isError: Boolean(res.isError),
+    envelope: JSON.parse(textPart.text) as ApiEnvelope<T>,
+  };
+}
+
+describe.skipIf(!dbReachable)('Catalogue & Cart services (integration)', () => {
   const createdUserIds: string[] = [];
   const createdRestaurantIds: string[] = [];
   const createdDishIds: string[] = [];
@@ -512,16 +541,182 @@ describe('Catalogue & Cart services (integration)', () => {
       );
     });
 
-    it('returns CART_EMPTY / NOT_FOUND appropriately on updateCartItem and removeFromCart', async () => {
+    it('returns NOT_FOUND consistently on updateCartItem and removeFromCart when the cart is empty', async () => {
       const user = await insertTestUser();
       await expectAppError(
         updateCartItem(user, { dish_id: jainSafeDishId, quantity: 2 }),
-        'CART_EMPTY',
+        'NOT_FOUND',
       );
       await expectAppError(
         removeFromCart(user, { dish_id: jainSafeDishId }),
         'NOT_FOUND',
       );
     });
+
+    it('enforces the per-line quantity ceiling across calls and update_cart_item', async () => {
+      const user = await insertTestUser({ city: 'Bengaluru', diet: 'nonveg' });
+
+      const first = await addToCart(user, { dish_id: jainSafeDishId, quantity: 30 });
+      expect(first.cart.items[0]?.quantity).toBe(30);
+
+      const overCumulative = await expectAppError(
+        addToCart(user, { dish_id: jainSafeDishId, quantity: 30 }),
+        'INVALID_ARGUMENTS',
+      );
+      expect(overCumulative.details?.max_quantity).toBe(50);
+
+      const afterRejected = await viewCart(user);
+      expect(afterRejected.cart?.items[0]?.quantity).toBe(30);
+
+      const atCeiling = await addToCart(user, { dish_id: jainSafeDishId, quantity: 20 });
+      expect(atCeiling.cart.items[0]?.quantity).toBe(50);
+
+      await expectAppError(
+        addToCart(user, { dish_id: jainSafeDishId, quantity: 1 }),
+        'INVALID_ARGUMENTS',
+      );
+      await expectAppError(
+        updateCartItem(user, { dish_id: jainSafeDishId, quantity: 51 }),
+        'INVALID_ARGUMENTS',
+      );
+      const updated = await updateCartItem(user, { dish_id: jainSafeDishId, quantity: 50 });
+      expect(updated.cart.items[0]?.quantity).toBe(50);
+    });
+
+    it('refuses cross-city add/update/remove with NOT_FOUND', async () => {
+      const puneRestaurantId = await insertTempRestaurant({ city: 'Pune', isOpen: true });
+      const puneDishId = await insertTempDish({
+        restaurantId: puneRestaurantId,
+        vegType: 'veg',
+        jainFriendly: true,
+        price: 100,
+      });
+      const user = await insertTestUser({ city: 'Bengaluru', diet: 'nonveg' });
+
+      await expectAppError(
+        addToCart(user, { dish_id: puneDishId, quantity: 1 }),
+        'NOT_FOUND',
+      );
+      expect(await viewCart(user)).toEqual({ cart: null });
+
+      // Seed a cross-city cart directly, then verify update/remove treat it as out of scope.
+      const cartId = crypto.randomUUID();
+      await getPool().query(
+        `INSERT INTO carts (id, user_id, restaurant_id) VALUES ($1, $2, $3)`,
+        [cartId, user.id, puneRestaurantId],
+      );
+      await getPool().query(
+        `INSERT INTO cart_items (cart_id, dish_id, quantity, unit_price) VALUES ($1, $2, 1, 100)`,
+        [cartId, puneDishId],
+      );
+
+      await expectAppError(
+        updateCartItem(user, { dish_id: puneDishId, quantity: 2 }),
+        'NOT_FOUND',
+      );
+      await expectAppError(
+        removeFromCart(user, { dish_id: puneDishId }),
+        'NOT_FOUND',
+      );
+    });
+
+    it('refuses cross-city add_to_cart and preview_order at the MCP tool level with NOT_FOUND', async () => {
+      const puneRestaurantId = await insertTempRestaurant({ city: 'Pune', isOpen: true });
+      const puneDishId = await insertTempDish({
+        restaurantId: puneRestaurantId,
+        vegType: 'veg',
+        jainFriendly: true,
+        price: 120,
+      });
+      const user = await insertTestUser({ city: 'Bengaluru', diet: 'nonveg' });
+
+      const server = createUserMcpServer(user);
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: 'twiggy-catalogue-cart-test', version: '0.1.0' });
+      try {
+        await server.connect(serverTransport);
+        await client.connect(clientTransport);
+
+        const addRaw = await client.callTool({
+          name: 'add_to_cart',
+          arguments: { dish_id: puneDishId, quantity: 1 },
+        });
+        const addParsed = parseToolEnvelope<unknown>(addRaw);
+        expect(addParsed.isError).toBe(true);
+        expect(addParsed.envelope.ok).toBe(false);
+        if (!addParsed.envelope.ok) {
+          expect(addParsed.envelope.error.code).toBe('NOT_FOUND');
+        }
+
+        const cartId = crypto.randomUUID();
+        await getPool().query(
+          `INSERT INTO carts (id, user_id, restaurant_id) VALUES ($1, $2, $3)`,
+          [cartId, user.id, puneRestaurantId],
+        );
+        await getPool().query(
+          `INSERT INTO cart_items (cart_id, dish_id, quantity, unit_price) VALUES ($1, $2, 1, 120)`,
+          [cartId, puneDishId],
+        );
+
+        const previewRaw = await client.callTool({
+          name: 'preview_order',
+          arguments: {},
+        });
+        const previewParsed = parseToolEnvelope<unknown>(previewRaw);
+        expect(previewParsed.isError).toBe(true);
+        expect(previewParsed.envelope.ok).toBe(false);
+        if (!previewParsed.envelope.ok) {
+          expect(previewParsed.envelope.error.code).toBe('NOT_FOUND');
+        }
+      } finally {
+        await client.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+      }
+    });
+  });
+});
+
+describe('Input schema hardening (pure)', () => {
+  it('pair-validates lat/lng on signup and profile update', () => {
+    const baseSignup = {
+      email: 'schema@example.test',
+      password: 'strong-password-123',
+      city: 'Bengaluru',
+      diet: 'veg' as const,
+    };
+    expect(signupSchema.safeParse({ ...baseSignup, lat: 12.97 }).success).toBe(false);
+    expect(signupSchema.safeParse({ ...baseSignup, lng: 77.59 }).success).toBe(false);
+    expect(
+      signupSchema.safeParse({ ...baseSignup, lat: 12.97, lng: 77.59 }).success,
+    ).toBe(true);
+    expect(signupSchema.safeParse(baseSignup).success).toBe(true);
+
+    expect(updateProfileSchema.safeParse({ lat: 12.97 }).success).toBe(false);
+    expect(updateProfileSchema.safeParse({ lng: 77.59 }).success).toBe(false);
+    expect(updateProfileSchema.safeParse({ lat: 12.97, lng: 77.59 }).success).toBe(true);
+    expect(updateProfileSchema.safeParse({ lat: null, lng: null }).success).toBe(true);
+  });
+
+  it('bounds allergen array count and string length', () => {
+    const baseEval = { diet: 'veg' as const, city: 'Bengaluru' };
+    expect(evalTokenSchema.safeParse(baseEval).success).toBe(true);
+    expect(
+      evalTokenSchema.safeParse({
+        ...baseEval,
+        allergens: Array.from({ length: 20 }, (_, i) => `allergen-${i}`),
+      }).success,
+    ).toBe(true);
+    expect(
+      evalTokenSchema.safeParse({
+        ...baseEval,
+        allergens: Array.from({ length: 21 }, (_, i) => `allergen-${i}`),
+      }).success,
+    ).toBe(false);
+    expect(
+      evalTokenSchema.safeParse({
+        ...baseEval,
+        allergens: ['x'.repeat(65)],
+      }).success,
+    ).toBe(false);
   });
 });

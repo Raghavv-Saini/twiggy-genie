@@ -13,6 +13,9 @@ import {
   signup,
 } from '../src/services/auth.service.js';
 import { getProfile, updateProfile } from '../src/services/profile.service.js';
+import { isDatabaseReachable } from './helpers/db-probe.js';
+
+const dbReachable = await isDatabaseReachable();
 
 function uniqueEmail(prefix = 't5'): string {
   return `${prefix}-${randomUUID()}@example.test`;
@@ -44,7 +47,7 @@ function createMockResponse(): {
   };
 }
 
-describe('Auth, eval token, profile, and auth middleware (Neon integration)', () => {
+describe.skipIf(!dbReachable)('Auth, eval token, profile, and auth middleware (Neon integration)', () => {
   const createdUserIds: string[] = [];
 
   function trackUser(id: string): void {

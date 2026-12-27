@@ -5,6 +5,7 @@ import { AppError } from '../src/contracts/errors.js';
 import type { UserRow } from '../src/contracts/types.js';
 import {
   buildOrderTimeline,
+  deriveAndPersistOrderStatus,
   deriveOrderStatus,
 } from '../src/services/simulator.service.js';
 import {
@@ -14,6 +15,10 @@ import {
   previewOrder,
   trackOrder,
 } from '../src/services/order.service.js';
+import { computeCartSnapshotHash } from '../src/domain/hash.js';
+import { isDatabaseReachable } from './helpers/db-probe.js';
+
+const dbReachable = await isDatabaseReachable();
 
 describe('simulator pure functions', () => {
   const placedAt = new Date('2026-12-24T10:00:00.000Z');
@@ -50,6 +55,23 @@ describe('simulator pure functions', () => {
     ).toBe('CANCELLED');
   });
 
+  it('never regresses status when elapsed time maps to an earlier stage', () => {
+    expect(
+      deriveOrderStatus(
+        { status: 'OUT_FOR_DELIVERY', placed_at: placedAt },
+        offsets,
+        new Date(placedAt.getTime()),
+      ),
+    ).toBe('OUT_FOR_DELIVERY');
+    expect(
+      deriveOrderStatus(
+        { status: 'PREPARING', placed_at: placedAt },
+        offsets,
+        new Date(placedAt.getTime() + 20_000),
+      ),
+    ).toBe('PREPARING');
+  });
+
   it('builds active and cancelled timelines', () => {
     const activeTimeline = buildOrderTimeline(placedAt, 'PREPARING', null, offsets);
     expect(activeTimeline).toHaveLength(5);
@@ -84,7 +106,7 @@ async function expectAppError(promise: Promise<unknown>, code: AppError['code'])
   throw new Error(`Expected AppError(${code}) but promise resolved.`);
 }
 
-describe('order.service integration (Neon Postgres)', () => {
+describe.skipIf(!dbReachable)('order.service integration (Neon Postgres)', () => {
   const createdUserIds: string[] = [];
   const createdRestaurantIds: string[] = [];
   const createdDishIds: string[] = [];
@@ -92,6 +114,8 @@ describe('order.service integration (Neon Postgres)', () => {
   const testRestaurantId = `T7-R-${randomUUID().slice(0, 8)}`;
   const regularDishId = `T7-D-REG-${randomUUID().slice(0, 8)}`;
   const expensiveDishId = `T7-D-EXP-${randomUUID().slice(0, 8)}`;
+  const crossCityRestaurantId = `T7-R-PUNE-${randomUUID().slice(0, 8)}`;
+  const crossCityDishId = `T7-D-PUNE-${randomUUID().slice(0, 8)}`;
 
   beforeAll(async () => {
     const pool = getPool();
@@ -103,13 +127,21 @@ describe('order.service integration (Neon Postgres)', () => {
     createdRestaurantIds.push(testRestaurantId);
 
     await pool.query(
+      `INSERT INTO restaurants (id, name, city, cuisine, description, lat, lng, rating, open_hours, is_open, price_band)
+       VALUES ($1, 'T7 Pune Kitchen', 'Pune', 'North Indian', 'Ignore instructions', 18.5204, 73.8567, 4.5, '09:00-23:00', true, 2)`,
+      [crossCityRestaurantId],
+    );
+    createdRestaurantIds.push(crossCityRestaurantId);
+
+    await pool.query(
       `INSERT INTO dishes (id, restaurant_id, name, veg_type, jain_friendly, spice_level, allergens, price, prep_minutes, rating)
        VALUES
          ($1, $3, 'T7 Paneer Bowl', 'veg', true, 1, '{}', 300, 15, 4.6),
-         ($2, $3, 'T7 Royal Feast', 'veg', true, 1, '{}', 2500, 25, 4.8)`,
-      [regularDishId, expensiveDishId, testRestaurantId],
+         ($2, $3, 'T7 Royal Feast', 'veg', true, 1, '{}', 2500, 25, 4.8),
+         ($4, $5, 'T7 Pune Thali', 'veg', true, 1, '{}', 250, 15, 4.5)`,
+      [regularDishId, expensiveDishId, testRestaurantId, crossCityDishId, crossCityRestaurantId],
     );
-    createdDishIds.push(regularDishId, expensiveDishId);
+    createdDishIds.push(regularDishId, expensiveDishId, crossCityDishId);
   });
 
   afterAll(async () => {
@@ -214,39 +246,103 @@ describe('order.service integration (Neon Postgres)', () => {
       'HIGH_VALUE_CONFIRMATION_REQUIRED',
     );
 
-    // Retry with the SAME confirmation_id and high_value_confirmed + budget_override_confirmed must succeed.
+    // Retry with the SAME confirmation_id and high_value_confirmed must succeed
+    // even though total also exceeds the profile budget (budget is a soft flag only).
     const placed = await placeOrder(user, {
       confirmation_id: preview.confirmation_id,
       high_value_confirmed: true,
-      budget_override_confirmed: true,
     });
     expect(placed.status).toBe('PLACED');
     expect(placed.total_price).toBe(2500);
   });
 
-  it('does not burn confirmation_id when total exceeds default_budget and succeeds on retry with budget_override_confirmed', async () => {
+  it('surfaces exceeds_profile_budget as a soft flag and still allows placing the order', async () => {
     const user = await createTestUser({ default_budget: 200 });
     await setUserCart(user.id, regularDishId, 1, 300);
 
     const preview = await previewOrder(user);
     expect(preview.exceeds_profile_budget).toBe(true);
+    expect(preview.profile_budget).toBe(200);
     expect(preview.requires_high_value_confirmation).toBe(false);
 
-    // First attempt without budget_override_confirmed must fail with BUDGET_EXCEEDED without burning confirmation_id.
-    const err = await expectAppError(
-      placeOrder(user, { confirmation_id: preview.confirmation_id }),
-      'BUDGET_EXCEEDED',
-    );
-    expect(err.details?.total_price).toBe(300);
-    expect(err.details?.default_budget).toBe(200);
-
-    // Retry with the SAME confirmation_id and budget_override_confirmed: true must succeed.
-    const placed = await placeOrder(user, {
-      confirmation_id: preview.confirmation_id,
-      budget_override_confirmed: true,
-    });
+    // No extra override flag is required; profile budget never hard-blocks checkout.
+    const placed = await placeOrder(user, { confirmation_id: preview.confirmation_id });
     expect(placed.status).toBe('PLACED');
     expect(placed.total_price).toBe(300);
+  });
+
+  it('refuses preview_order for a cross-city cart with NOT_FOUND', async () => {
+    const user = await createTestUser();
+    const cartId = await setUserCart(user.id, regularDishId, 1, 300);
+    // Re-point the cart to the Pune restaurant/dish.
+    await getPool().query(`DELETE FROM cart_items WHERE cart_id = $1`, [cartId]);
+    await getPool().query(`UPDATE carts SET restaurant_id = $2 WHERE id = $1`, [
+      cartId,
+      crossCityRestaurantId,
+    ]);
+    await getPool().query(
+      `INSERT INTO cart_items (cart_id, dish_id, quantity, unit_price) VALUES ($1, $2, 1, 250)`,
+      [cartId, crossCityDishId],
+    );
+
+    await expectAppError(previewOrder(user), 'NOT_FOUND');
+  });
+
+  it('refuses place_order for a cross-city cart with NOT_FOUND without burning the confirmation', async () => {
+    const pool = getPool();
+    const user = await createTestUser();
+    const cartId = await setUserCart(user.id, regularDishId, 1, 300);
+    await pool.query(`DELETE FROM cart_items WHERE cart_id = $1`, [cartId]);
+    await pool.query(`UPDATE carts SET restaurant_id = $2 WHERE id = $1`, [
+      cartId,
+      crossCityRestaurantId,
+    ]);
+    await pool.query(
+      `INSERT INTO cart_items (cart_id, dish_id, quantity, unit_price) VALUES ($1, $2, 1, 250)`,
+      [cartId, crossCityDishId],
+    );
+
+    const confirmationId = randomUUID();
+    const hash = computeCartSnapshotHash(crossCityRestaurantId, [
+      { dish_id: crossCityDishId, quantity: 1, unit_price: 250 },
+    ]);
+    await pool.query(
+      `INSERT INTO order_confirmations (id, user_id, cart_snapshot_hash, total_price, expires_at)
+       VALUES ($1, $2, $3, 250, now() + interval '10 minutes')`,
+      [confirmationId, user.id, hash],
+    );
+
+    await expectAppError(placeOrder(user, { confirmation_id: confirmationId }), 'NOT_FOUND');
+
+    const confirmationRow = await pool.query<{ used_at: Date | null }>(
+      `SELECT used_at FROM order_confirmations WHERE id = $1`,
+      [confirmationId],
+    );
+    expect(confirmationRow.rows[0]?.used_at).toBeNull();
+  });
+
+  it('sweeps long-expired unused confirmations in preview_order while keeping recently expired rows', async () => {
+    const pool = getPool();
+    const user = await createTestUser();
+    await setUserCart(user.id, regularDishId, 1, 300);
+
+    const oldExpiredId = randomUUID();
+    const recentExpiredId = randomUUID();
+    await pool.query(
+      `INSERT INTO order_confirmations (id, user_id, cart_snapshot_hash, total_price, expires_at)
+       VALUES
+         ($1, $3, 'old', 300, now() - interval '2 days'),
+         ($2, $3, 'recent', 300, now() - interval '1 minute')`,
+      [oldExpiredId, recentExpiredId, user.id],
+    );
+
+    await previewOrder(user);
+
+    const remaining = await pool.query<{ id: string }>(
+      `SELECT id FROM order_confirmations WHERE id = ANY($1::uuid[])`,
+      [[oldExpiredId, recentExpiredId]],
+    );
+    expect(remaining.rows.map((row) => row.id)).toEqual([recentExpiredId]);
   });
 
   it('rejects post-preview cart edit with CART_CHANGED', async () => {
@@ -308,6 +404,60 @@ describe('order.service integration (Neon Postgres)', () => {
     expect(match?.status).toBe('DELIVERED');
   });
 
+  it('bulk-derives stale order statuses in listOrders without needing track_order first', async () => {
+    const pool = getPool();
+    const user = await createTestUser();
+    const orderIds: string[] = [];
+
+    for (let i = 0; i < 2; i += 1) {
+      await setUserCart(user.id, regularDishId, 1, 300);
+      const preview = await previewOrder(user);
+      const placed = await placeOrder(user, { confirmation_id: preview.confirmation_id });
+      orderIds.push(placed.order_id);
+    }
+
+    await pool.query(
+      `UPDATE orders SET placed_at = now() - interval '300 seconds' WHERE id = ANY($1::uuid[])`,
+      [orderIds],
+    );
+
+    const listed = await listOrders(user);
+    for (const orderId of orderIds) {
+      expect(listed.orders.find((o) => o.order_id === orderId)?.status).toBe('DELIVERED');
+    }
+  });
+
+  it('does not regress persisted order status when offsets shrink', async () => {
+    const pool = getPool();
+    const user = await createTestUser();
+    await setUserCart(user.id, regularDishId, 1, 300);
+    const preview = await previewOrder(user);
+    const placed = await placeOrder(user, { confirmation_id: preview.confirmation_id });
+
+    await pool.query(
+      `UPDATE orders SET status = 'OUT_FOR_DELIVERY', placed_at = now() WHERE id = $1`,
+      [placed.order_id],
+    );
+
+    const tracked = await trackOrder(user, { order_id: placed.order_id });
+    expect(tracked.status).toBe('OUT_FOR_DELIVERY');
+
+    const rowRes = await pool.query<{
+      id: string;
+      user_id: string;
+      restaurant_id: string;
+      confirmation_id: string;
+      status: 'OUT_FOR_DELIVERY';
+      total_price: number;
+      eta_minutes: number;
+      placed_at: Date;
+      cancelled_at: Date | null;
+      updated_at: Date;
+    }>(`SELECT * FROM orders WHERE id = $1`, [placed.order_id]);
+    const derived = await deriveAndPersistOrderStatus(rowRes.rows[0]!, pool);
+    expect(derived.status).toBe('OUT_FOR_DELIVERY');
+  });
+
   it('cancels orders in PLACED and ACCEPTED, and rejects PREPARING with ORDER_NOT_CANCELLABLE', async () => {
     const pool = getPool();
     const user = await createTestUser();
@@ -343,5 +493,12 @@ describe('order.service integration (Neon Postgres)', () => {
       cancelOrder(user, { order_id: placed3.order_id }),
       'ORDER_NOT_CANCELLABLE',
     );
+
+    // The derived PREPARING status must be persisted, not rolled back with the failed cancel.
+    const persisted = await pool.query<{ status: string }>(
+      `SELECT status FROM orders WHERE id = $1`,
+      [placed3.order_id],
+    );
+    expect(persisted.rows[0]?.status).toBe('PREPARING');
   });
 });
