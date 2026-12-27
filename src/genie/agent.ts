@@ -24,6 +24,16 @@ export const DEFAULT_GEMINI_MODEL_ID = 'gemini-3.5-flash-lite';
 export const MAX_TOOL_CALLS_PER_TURN = 6;
 export const MAX_MODEL_STEPS_PER_TURN = 10;
 export const MAX_GEMINI_429_RETRIES = 3;
+export const DEFAULT_TURN_DEADLINE_MS = 90_000;
+export const MAX_GET_MENU_CALLS_PER_TURN = 2;
+export const MAX_HISTORY_MESSAGES = 20;
+
+const TURN_TIMEOUT_MESSAGE = 'Genie took too long to respond. Please try again.';
+const TURN_ABORTED_MESSAGE = 'Request was cancelled before Genie finished responding.';
+const TURN_ERROR_FALLBACK_MESSAGE =
+  'Genie encountered a temporary error while processing your request. Please try again.';
+const VAGUE_INTENT_CLARIFYING_QUESTION =
+  'What kind of food are you in the mood for, and do you have a budget in mind?';
 
 const NON_RETRYABLE_GUARDRAIL_CODES = new Set<string>([
   'ALLERGEN_VIOLATION',
@@ -76,7 +86,77 @@ function canonicalizeValue(value: unknown): unknown {
   return value;
 }
 
+// Matches concrete food, cuisine, dish, restaurant, budget, spice, diet, allergen,
+// meal-slot, ETA, order-action, tracking, or cancellation intent.
+const CONCRETE_INTENT_PATTERN =
+  /\b(?:veg|vegetarian|non[- ]?veg|vegan|jain|eggetarian|gluten|dairy|milk|lactose|peanut|peanuts|tree[_\s-]?nut|nuts?|soy|soya|shellfish|shrimp|prawn|crab|fish|sesame|egg|eggs|allergic|allergy|without|free|spicy|spice|mild|hot|medium|tangy|sweet|sour|savou?ry|less\s+spicy|more\s+spicy|indian|north\s+indian|south\s+indian|chinese|italian|mexican|thai|japanese|korean|continental|mughlai|punjabi|gujarati|bengali|hyderabadi|kerala|coastal|street\s+food|fast\s+food|biryani|pulao|rice|paneer|chicken|mutton|lamb|beef|pork|dal|daal|lentil|curry|masala|tikka|kebab|kabab|tandoori|roti|naan|paratha|kulcha|chapati|dosa|idli|vada|uttapam|upma|pongal|sambar|rasam|chole|rajma|pav|bhaji|chaat|samosa|pakora|momos?|noodles?|manchurian|fried\s+rice|soup|salad|pizza|pasta|burger|sandwich|wrap|roll|kathi|shawarma|taco|burrito|quesadilla|sushi|ramen|dim\s*sum|bowl|thali|combo|platter|meal|lunch|dinner|breakfast|brunch|snack|starter|appetizer|dessert|cake|brownie|pastry|ice\s*cream|gulab\s+jamun|halwa|kheer|rasmalai|kulfi|payasam|drink|beverage|chai|tea|coffee|lassi|shake|juice|mocktail|soda|water|bhature|kulche|khichdi|poha|maggi|fries|wings|nuggets|steak|seafood|tofu|mushroom|gobi|aloo|bhindi|palak|kofta|korma|nihari|haleem|kebabs|bhatura|puris?|poori|appam|puttu|sabzi|subzi|raita|budget|under|below|within|max|cheap|affordable|expensive|inr|rs|rupees?|\d+|minutes?|mins?|quick|fast|express|track|status|cancel|refund|where(?:'s|\s+is)\s+my|cart|basket|checkout|preview|place\s+(?:it|the\s+order|my\s+order)|repeat|reorder|make\s+it|add|remove|update|swap|replace|change|increase|decrease|double|confirm|proceed|restaurant|cafe|kitchen|house|dhaba|bistro|bakery|corner|palace|hotel|point|hub|from\s+[a-z0-9]+)\b|₹/i;
+
+const CASE_SENSITIVE_PLACE_REF_PATTERN = /\bat\s+[A-Z][a-z]+/;
+
+export function isVagueFirstTurnIntent(message: string): boolean {
+  const trimmed = message.trim();
+  if (trimmed.length === 0) return true;
+  if (CONCRETE_INTENT_PATTERN.test(trimmed)) return false;
+  if (CASE_SENSITIVE_PLACE_REF_PATTERN.test(trimmed)) return false;
+  return true;
+}
+
+function hasPriorClarifyingQuestion(messages: GenieMessageRow[]): boolean {
+  return messages.some((msg) => {
+    if (msg.role !== 'assistant' || !msg.content.includes('?')) {
+      return false;
+    }
+    // Order-preview confirmation prompts are not clarifying questions.
+    const trace = Array.isArray(msg.tool_trace_json) ? msg.tool_trace_json : [];
+    const didPreview = trace.some((entry) => entry?.tool === 'preview_order' && entry.ok);
+    return !didPreview;
+  });
+}
+
+export function enforceAtMostOneQuestion(text: string): string {
+  const questionMarks = (text.match(/\?/g) ?? []).length;
+  if (questionMarks <= 1) {
+    return text;
+  }
+
+  const segments = text.split(/(?<=[.!?])\s+/);
+  const kept: string[] = [];
+  let seenQuestion = false;
+
+  for (const segment of segments) {
+    if (segment.includes('?')) {
+      if (!seenQuestion) {
+        kept.push(segment);
+        seenQuestion = true;
+      }
+    } else {
+      kept.push(segment);
+    }
+  }
+
+  let result = kept.join(' ').trim();
+  // Safety net if a single segment contained multiple '?' characters.
+  if ((result.match(/\?/g) ?? []).length > 1) {
+    let seenFirst = false;
+    result = result.replace(/\?/g, () => {
+      if (!seenFirst) {
+        seenFirst = true;
+        return '?';
+      }
+      return '.';
+    });
+  }
+  return result;
+}
+
 function guardrailKeyForToolCall(toolName: string, args: Record<string, unknown>): string {
+  if (
+    (toolName === 'add_to_cart' || toolName === 'update_cart_item') &&
+    typeof args.dish_id === 'string' &&
+    args.dish_id.length > 0
+  ) {
+    return `${toolName}:${args.dish_id}`;
+  }
   return `${toolName}:${JSON.stringify(canonicalizeValue(args))}`;
 }
 
@@ -93,6 +173,8 @@ export interface GenieModelTurnInput {
   modelId: string;
   turnIndex: number;
   stepIndex: number;
+  abortSignal?: AbortSignal;
+  deadlineAt?: number;
 }
 
 export interface GenieModelTurnOutput {
@@ -141,6 +223,7 @@ export type GenieAgentSseEvent =
       data: {
         code: string;
         message: string;
+        request_id?: string;
         details?: Record<string, unknown>;
       };
     };
@@ -153,6 +236,8 @@ export interface RunGenieTurnParams {
   mcpBaseUrl: string;
   modelRunner?: GenieModelRunner;
   abortSignal?: AbortSignal;
+  turnDeadlineMs?: number;
+  requestId?: string;
   onEvent: (event: GenieAgentSseEvent) => void;
 }
 
@@ -165,8 +250,80 @@ export interface RunGenieTurnResult {
   usage: GenieUsageMetadata;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function createTurnTimeoutError(): Error {
+  const err = new Error('TURN_TIMEOUT');
+  err.name = 'TurnTimeoutError';
+  return err;
+}
+
+function isTurnTimeoutError(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'TurnTimeoutError' || error.message === 'TURN_TIMEOUT');
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  const err = new Error('AbortError');
+  err.name = 'AbortError';
+  return err;
+}
+
+function resolveTurnDeadlineMs(explicit?: number): number {
+  if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit > 0) {
+    return explicit;
+  }
+  const rawEnv = process.env.GENIE_TURN_DEADLINE_MS;
+  if (rawEnv) {
+    const parsed = Number.parseInt(rawEnv, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return DEFAULT_TURN_DEADLINE_MS;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 function isTransientGeminiError(error: unknown): boolean {
@@ -214,15 +371,23 @@ function createDefaultGeminiRunner(apiKey: string): GenieModelRunner {
     let lastError: unknown;
     const maxRetries = Math.max(MAX_GEMINI_429_RETRIES, 4);
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (input.abortSignal?.aborted) {
+        throw createAbortError(input.abortSignal);
+      }
+      if (input.deadlineAt !== undefined && Date.now() >= input.deadlineAt) {
+        throw createTurnTimeoutError();
+      }
       try {
-        const response = await ai.models.generateContent({
+        const generatePromise = ai.models.generateContent({
           model: input.modelId,
           contents: input.contents,
           config: {
             systemInstruction: input.systemPrompt,
             tools: input.tools.length > 0 ? [{ functionDeclarations: input.tools }] : undefined,
+            ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
           },
         });
+        const response = await raceWithAbort(generatePromise, input.abortSignal);
 
         const candidate = response.candidates?.[0];
         const parts = candidate?.content?.parts ?? [];
@@ -265,10 +430,22 @@ function createDefaultGeminiRunner(apiKey: string): GenieModelRunner {
         };
       } catch (error) {
         lastError = error;
+        if (input.abortSignal?.aborted || isTurnTimeoutError(error)) {
+          throw error;
+        }
         if (isTransientGeminiError(error) && attempt < maxRetries) {
           const hintedMs = parseRetryDelayMs(error);
           const backoffMs = hintedMs ?? 2000 * 2 ** attempt;
-          await sleep(backoffMs);
+          const remainingMs =
+            input.deadlineAt !== undefined ? input.deadlineAt - Date.now() : Infinity;
+          if (remainingMs <= 0) {
+            throw createTurnTimeoutError();
+          }
+          const waitMs = Math.min(backoffMs, remainingMs);
+          await sleep(waitMs, input.abortSignal);
+          if (input.deadlineAt !== undefined && Date.now() >= input.deadlineAt) {
+            throw createTurnTimeoutError();
+          }
           continue;
         }
         throw error;
@@ -398,7 +575,11 @@ export async function getConversationWithMessages(
 }
 
 function buildInitialContents(history: GenieMessageRow[]): Content[] {
-  return history.map((msg) => ({
+  const recent =
+    history.length > MAX_HISTORY_MESSAGES
+      ? history.slice(history.length - MAX_HISTORY_MESSAGES)
+      : history;
+  return recent.map((msg) => ({
     role: msg.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: msg.content }],
   }));
@@ -417,7 +598,8 @@ function emitChunkedTokens(text: string, onEvent: (event: GenieAgentSseEvent) =>
 }
 
 export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenieTurnResult> {
-  const { user, authToken, message, conversationId, mcpBaseUrl, abortSignal, onEvent } = params;
+  const { user, authToken, message, conversationId, mcpBaseUrl, abortSignal, requestId, onEvent } =
+    params;
   const env = getEnv();
   const modelId = env.geminiModelId ?? DEFAULT_GEMINI_MODEL_ID;
   const modelRunner =
@@ -435,6 +617,7 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
   const pool = getPool();
   const conversation = await getOrCreateConversation(user.id, conversationId);
   const priorMessages = await loadConversationMessages(conversation.id);
+  const clarifyingQuestionAsked = hasPriorClarifyingQuestion(priorMessages);
 
   // Increment turn_count atomically for this user message.
   const turnUpdate = await pool.query<{
@@ -470,7 +653,6 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
     data: { conversation_id: conversation.id, turn_index: currentTurn },
   });
 
-  const mcpClient = createGenieMcpClient({ mcpBaseUrl, authToken });
   const toolTrace: GenieToolTraceEntry[] = [];
   const totalUsage: GenieUsageMetadata = {
     input_tokens: 0,
@@ -478,9 +660,84 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
     total_tokens: 0,
   };
   let executedToolCalls = 0;
+  let getMenuCallsThisTurn = 0;
   let finalReply = '';
   let cappedByToolLimit = false;
+  let assistantMessagePersisted = false;
 
+  const persistAssistantMessageOnce = async (replyText: string): Promise<void> => {
+    if (assistantMessagePersisted) return;
+    assistantMessagePersisted = true;
+    await pool.query(
+      `INSERT INTO genie_messages (id, conversation_id, turn_index, role, content, tool_trace_json)
+       VALUES ($1, $2, $3, 'assistant', $4, $5::jsonb)`,
+      [
+        crypto.randomUUID(),
+        conversation.id,
+        currentTurn,
+        replyText,
+        JSON.stringify(toolTrace),
+      ],
+    );
+    await pool.query(
+      `UPDATE genie_conversations SET updated_at = now() WHERE id = $1`,
+      [conversation.id],
+    );
+  };
+
+  // Deterministic vague-intent pre-check: short-circuit without calling Gemini or tools.
+  if (
+    currentTurn === 1 &&
+    !hadPendingPreviewBeforeTurn &&
+    !clarifyingQuestionAsked &&
+    isVagueFirstTurnIntent(message)
+  ) {
+    finalReply = VAGUE_INTENT_CLARIFYING_QUESTION;
+    emitChunkedTokens(finalReply, onEvent);
+    await persistAssistantMessageOnce(finalReply);
+    onEvent({
+      event: 'done',
+      data: {
+        conversation_id: conversation.id,
+        turn_index: currentTurn,
+        reply: finalReply,
+        tool_calls: 0,
+        tool_trace: [],
+        usage: totalUsage,
+      },
+    });
+    return {
+      conversation_id: conversation.id,
+      turn_index: currentTurn,
+      reply: finalReply,
+      tool_calls: 0,
+      tool_trace: [],
+      usage: totalUsage,
+    };
+  }
+
+  // Combined AbortController for caller disconnect OR turn deadline timeout.
+  const deadlineMs = resolveTurnDeadlineMs(params.turnDeadlineMs);
+  const deadlineAt = Date.now() + deadlineMs;
+  const combinedController = new AbortController();
+  let timedOut = false;
+
+  const onCallerAbort = () => {
+    combinedController.abort(abortSignal?.reason ?? createAbortError(abortSignal));
+  };
+  if (abortSignal) {
+    if (abortSignal.aborted) {
+      combinedController.abort(abortSignal.reason ?? createAbortError(abortSignal));
+    } else {
+      abortSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+  const deadlineTimer = setTimeout(() => {
+    timedOut = true;
+    combinedController.abort(createTurnTimeoutError());
+  }, deadlineMs);
+
+  const mcpClient = createGenieMcpClient({ mcpBaseUrl, authToken });
   const guardrailBlockedTools = new Set<string>();
   const retryableAttemptsByTool = new Map<string, number>();
 
@@ -502,36 +759,76 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
     previewTurn: pendingPreviewTurn,
     highValue: pendingHighValue,
     cartSummary,
+    turnCount: currentTurn,
+    clarifyingQuestionAsked,
   });
   const contents: Content[] = [
     ...buildInitialContents(priorMessages),
     { role: 'user', parts: [{ text: message }] },
   ];
 
-  try {
-    const mcpTools = await mcpClient.listTools();
-    const functionDeclarations = mcpToolsToFunctionDeclarations(mcpTools);
-
-    for (let stepIndex = 0; stepIndex < MAX_MODEL_STEPS_PER_TURN; stepIndex++) {
-      if (abortSignal?.aborted) {
-        return {
+  const handleTurnStopped = async (
+    reason: 'timeout' | 'abort',
+  ): Promise<RunGenieTurnResult> => {
+    const fallbackReply = reason === 'timeout' ? TURN_TIMEOUT_MESSAGE : TURN_ABORTED_MESSAGE;
+    await persistAssistantMessageOnce(fallbackReply).catch(() => undefined);
+    if (reason === 'timeout' && !abortSignal?.aborted) {
+      onEvent({
+        event: 'error',
+        data: {
+          code: 'TURN_TIMEOUT',
+          message: TURN_TIMEOUT_MESSAGE,
+          ...(requestId ? { request_id: requestId } : {}),
+        },
+      });
+      onEvent({
+        event: 'done',
+        data: {
           conversation_id: conversation.id,
           turn_index: currentTurn,
-          reply: finalReply,
+          reply: fallbackReply,
           tool_calls: executedToolCalls,
           tool_trace: toolTrace,
           usage: totalUsage,
-        };
+        },
+      });
+    }
+    return {
+      conversation_id: conversation.id,
+      turn_index: currentTurn,
+      reply: fallbackReply,
+      tool_calls: executedToolCalls,
+      tool_trace: toolTrace,
+      usage: totalUsage,
+    };
+  };
+
+  try {
+    if (combinedController.signal.aborted) {
+      return await handleTurnStopped(timedOut ? 'timeout' : 'abort');
+    }
+
+    const mcpTools = await raceWithAbort(mcpClient.listTools(), combinedController.signal);
+    const functionDeclarations = mcpToolsToFunctionDeclarations(mcpTools);
+
+    for (let stepIndex = 0; stepIndex < MAX_MODEL_STEPS_PER_TURN; stepIndex++) {
+      if (combinedController.signal.aborted) {
+        return await handleTurnStopped(timedOut ? 'timeout' : 'abort');
       }
 
-      const modelOutput = await modelRunner({
-        systemPrompt,
-        contents,
-        tools: functionDeclarations,
-        modelId,
-        turnIndex: currentTurn,
-        stepIndex,
-      });
+      const modelOutput = await raceWithAbort(
+        modelRunner({
+          systemPrompt,
+          contents,
+          tools: functionDeclarations,
+          modelId,
+          turnIndex: currentTurn,
+          stepIndex,
+          abortSignal: combinedController.signal,
+          deadlineAt,
+        }),
+        combinedController.signal,
+      );
 
       if (modelOutput.usage) {
         totalUsage.input_tokens += modelOutput.usage.input_tokens;
@@ -568,15 +865,8 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
       const functionResponseParts: Part[] = [];
 
       for (const call of functionCalls) {
-        if (abortSignal?.aborted) {
-          return {
-            conversation_id: conversation.id,
-            turn_index: currentTurn,
-            reply: finalReply,
-            tool_calls: executedToolCalls,
-            tool_trace: toolTrace,
-            usage: totalUsage,
-          };
+        if (combinedController.signal.aborted) {
+          return await handleTurnStopped(timedOut ? 'timeout' : 'abort');
         }
 
         if (executedToolCalls >= MAX_TOOL_CALLS_PER_TURN) {
@@ -601,9 +891,9 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
           | undefined;
         let durationMs = 0;
 
-        // Enforce 0 retries on guardrail refusals within the same turn (per tool + canonical args).
+        // Enforce 0 retries on guardrail refusals within the same turn (per tool + canonical args / dish_id).
+        // Synthetic rejections do NOT burn executedToolCalls.
         if (guardrailBlockedTools.has(guardrailKey)) {
-          executedToolCalls += 1;
           resultError = {
             code: 'GUARDRAIL_NO_RETRY',
             message: `Tool ${toolName} with these arguments was already refused by a safety guardrail in this turn and will not be retried.`,
@@ -611,10 +901,18 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
         } else if (
           (retryableAttemptsByTool.get(toolName) ?? 0) >= 2
         ) {
-          executedToolCalls += 1;
           resultError = {
             code: 'RETRY_LIMIT_EXCEEDED',
             message: `Tool ${toolName} exceeded the maximum of 1 retry in this turn.`,
+          };
+        } else if (
+          toolName === 'get_menu' &&
+          getMenuCallsThisTurn >= MAX_GET_MENU_CALLS_PER_TURN
+        ) {
+          resultError = {
+            code: 'MENU_CALL_LIMIT',
+            message:
+              'You already inspected 2 restaurant menus this turn. Use matching_dishes returned by search_restaurants directly instead of menu-hopping across more restaurants.',
           };
         } else if (toolName === 'place_order') {
           // Code-level persisted turn gate:
@@ -627,14 +925,12 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
           const userConfirmed = isExplicitAffirmativeConfirmation(message);
 
           if (!hasPendingPreview) {
-            executedToolCalls += 1;
             resultError = {
               code: 'CONFIRMATION_INVALID',
               message:
                 'No pending order preview exists. Call preview_order first and wait for user confirmation in the next turn.',
             };
           } else if (!isNextTurn) {
-            executedToolCalls += 1;
             resultError = {
               code: 'CONFIRMATION_INVALID',
               message:
@@ -646,7 +942,6 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
               },
             };
           } else if (!userConfirmed) {
-            executedToolCalls += 1;
             resultError = {
               code: 'CONFIRMATION_INVALID',
               message:
@@ -664,15 +959,24 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
             }
 
             executedToolCalls += 1;
-            const mcpRes = await mcpClient.callTool(toolName, toolArgs);
+            const mcpRes = await raceWithAbort(
+              mcpClient.callTool(toolName, toolArgs),
+              combinedController.signal,
+            );
             okResult = mcpRes.ok;
             resultData = mcpRes.data;
             resultError = mcpRes.error;
             durationMs = mcpRes.durationMs;
           }
         } else {
+          if (toolName === 'get_menu') {
+            getMenuCallsThisTurn += 1;
+          }
           executedToolCalls += 1;
-          const mcpRes = await mcpClient.callTool(toolName, toolArgs);
+          const mcpRes = await raceWithAbort(
+            mcpClient.callTool(toolName, toolArgs),
+            combinedController.signal,
+          );
           okResult = mcpRes.ok;
           resultData = mcpRes.data;
           resultError = mcpRes.error;
@@ -789,19 +1093,13 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
         'I have completed the requested checks. Please let me know how you would like to proceed.';
     }
 
+    if (!placedOrPreviewedThisTurn) {
+      finalReply = enforceAtMostOneQuestion(finalReply);
+    }
+
     emitChunkedTokens(finalReply, onEvent);
 
-    await pool.query(
-      `INSERT INTO genie_messages (id, conversation_id, turn_index, role, content, tool_trace_json)
-       VALUES ($1, $2, $3, 'assistant', $4, $5::jsonb)`,
-      [
-        crypto.randomUUID(),
-        conversation.id,
-        currentTurn,
-        finalReply,
-        JSON.stringify(toolTrace),
-      ],
-    );
+    await persistAssistantMessageOnce(finalReply);
 
     // Clear stale pending preview state if a preview existed before this turn
     // and neither place_order nor a new preview_order succeeded during this turn.
@@ -816,11 +1114,6 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
         [conversation.id],
       );
     }
-
-    await pool.query(
-      `UPDATE genie_conversations SET updated_at = now() WHERE id = $1`,
-      [conversation.id],
-    );
 
     onEvent({
       event: 'done',
@@ -842,7 +1135,18 @@ export async function runGenieTurn(params: RunGenieTurnParams): Promise<RunGenie
       tool_trace: toolTrace,
       usage: totalUsage,
     };
+  } catch (error) {
+    if (timedOut || isTurnTimeoutError(error)) {
+      return await handleTurnStopped('timeout');
+    }
+    if (abortSignal?.aborted || combinedController.signal.aborted) {
+      return await handleTurnStopped('abort');
+    }
+    await persistAssistantMessageOnce(TURN_ERROR_FALLBACK_MESSAGE).catch(() => undefined);
+    throw error;
   } finally {
+    clearTimeout(deadlineTimer);
+    abortSignal?.removeEventListener('abort', onCallerAbort);
     await mcpClient.close();
   }
 }

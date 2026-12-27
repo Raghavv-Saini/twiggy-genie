@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { getEnv } from '../config/env.js';
@@ -15,6 +16,7 @@ import { zodErrorToAppError } from '../services/auth.service.js';
 export interface CreateGenieRouterOptions {
   mcpBaseUrl?: string;
   modelRunner?: GenieModelRunner;
+  turnDeadlineMs?: number;
 }
 
 const conversationIdParamSchema = z.object({
@@ -43,6 +45,7 @@ export function createGenieRouter(options?: CreateGenieRouterOptions): Router {
       return;
     }
 
+    const requestId = crypto.randomUUID();
     const mcpBaseUrl = options?.mcpBaseUrl ?? getEnv().appBaseUrl;
 
     res.status(200);
@@ -50,6 +53,7 @@ export function createGenieRouter(options?: CreateGenieRouterOptions): Router {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('X-Request-Id', requestId);
     res.flushHeaders();
 
     const controller = new AbortController();
@@ -67,6 +71,8 @@ export function createGenieRouter(options?: CreateGenieRouterOptions): Router {
         conversationId: parsed.data.conversation_id,
         mcpBaseUrl,
         modelRunner: options?.modelRunner,
+        turnDeadlineMs: options?.turnDeadlineMs,
+        requestId,
         abortSignal: controller.signal,
         onEvent: (event) => {
           if (!res.writableEnded && !controller.signal.aborted) {
@@ -84,17 +90,29 @@ export function createGenieRouter(options?: CreateGenieRouterOptions): Router {
           data: {
             code: error.code,
             message: error.message,
+            request_id: requestId,
             ...(error.details !== undefined ? { details: error.details } : {}),
           },
         });
       } else {
-        console.error('[genie/chat] Unhandled error:', error);
+        console.error(
+          JSON.stringify({
+            event: 'genie_sse_error',
+            request_id: requestId,
+            conversation_id: parsed.data.conversation_id ?? null,
+            user_id: user.id,
+            error_name: error instanceof Error ? error.name : typeof error,
+            error_message: error instanceof Error ? error.message : String(error),
+            ...(error instanceof Error && error.stack ? { stack: error.stack } : {}),
+          }),
+        );
         writeSseEvent(res, {
           event: 'error',
           data: {
             code: 'INTERNAL_ERROR',
             message:
               'Genie encountered a temporary error while processing your request. Please try again.',
+            request_id: requestId,
           },
         });
       }
